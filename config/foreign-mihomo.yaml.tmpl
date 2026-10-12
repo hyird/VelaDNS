@@ -119,35 +119,19 @@ plugins:
           - has_wanted_ans
         exec: $auto_forward_fallback
 
-  # A name that is already classified as global does not need a real answer
-  # first. PaoPaoDNS sends its force_forward_list straight to the custom
-  # forwarder; resolving it over DoH beforehand only added a slow, failure-prone
-  # step to the hot path, and left a real address sitting in the context ready
-  # to be handed out on any hiccup. Encrypted real DNS is the stand-by here, not
-  # a prerequisite.
-  - tag: encrypted_real_standby
-    type: sequence
-    args:
-      - exec: veladns_decision fallback_secure_lookup
-      - exec: drop_resp
-      - exec: $secure_real_path
-
-  - tag: fakeip_first
-    type: fallback
-    args:
-      primary: fakeip_query
-      secondary: encrypted_real_standby
-      threshold: 2000
-      always_standby: false
-
+  # Proxy-mapped names go only to Mihomo, including non-A questions. Circuit
+  # errors propagate as SERVFAIL; no real lookup or cached real answer can
+  # substitute for this policy. Preserve Mihomo's NXDOMAIN and NODATA replies.
   - tag: foreign_path
     type: sequence
     args:
       - matches:
           - qtype 1
-        exec: $fakeip_first
-      # Non-A questions never carry a fake IP, and a failed fake-IP lookup
-      # leaves nothing behind. Both resolve over encrypted real DNS.
+        exec: veladns_decision fakeip_attempt
+      - exec: drop_resp
+      - exec: $auto_forward_circuit
       - matches:
-          - '!has_resp'
-        exec: $secure_real_path
+          - qtype 1
+          - rcode 0
+          - has_wanted_ans
+        exec: veladns_decision fakeip_answer

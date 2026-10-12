@@ -20,6 +20,7 @@ plugins:
 
   # Operators maintain two semantic domain mappings. Explicit direct names
   # always resolve through the encrypted, DNSSEC-validating real-IP path.
+  # Proxy names require Mihomo and never fall back to the real-IP path.
   - tag: direct_domains
     type: veladns_rule_file
     args:

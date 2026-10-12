@@ -27,8 +27,9 @@ plugins:
       - exec: veladns_decision secure_non_cn
       - exec: accept
 
+  # Without Mihomo, proxy-mapped names must fail rather than resolve directly.
   - tag: foreign_path
     type: sequence
     args:
-      - exec: veladns_decision secure_foreign
-      - exec: goto secure_real_path
+      - exec: veladns_decision proxy_unavailable
+      - exec: reject 2

@@ -94,8 +94,8 @@ while [ "$i" -lt 40 ]; do
 done
 [ "$ready" -eq 1 ] || fail "VelaDNS did not become ready"
 
-# proxy.txt is deliberately empty in this container. This verifies the
-# PaoPaoDNS-style final classifier rather than a domain-list fast path.
+# These names are absent from both proxy lists. This verifies the final
+# classifier rather than a domain-list fast path.
 cn_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$dns_ip" www.12306.cn A)
 [ -n "$cn_answer" ] || fail "mainland domain returned no A record"
 printf '%s\n' "$cn_answer" | grep -q '198\.18\.0\.42' \
@@ -116,7 +116,7 @@ printf '%s\n' "$fakeip_first_answer" | grep -qx '198.18.0.42' \
 # without restarting MosDNS, while malformed entries are removed from disk.
 mosdns_pid_before_reload=$(docker exec "$dns_name" pidof mosdns)
 docker exec "$dns_name" sh -c \
-  'printf "full:fakeip-first.test\nfull:hot-reload.test\nfull:bad domain\n" > /data/proxy.txt'
+  'printf "full:fakeip-first.test\nfull:www.wikipedia.org\nfull:hot-reload.test\nfull:bad domain\n" > /data/proxy.txt'
 hot_reload_answer=
 i=0
 while [ "$i" -lt 10 ]; do
@@ -207,23 +207,26 @@ docker exec "$dns_name" sh -c \
    grep -q 'do-not-query-localhost: no' /run/veladns/unbound.conf &&
    ! grep -R -E 'addr: https://|dial_addr:|forward-addr: (223\\.5\\.5\\.5|119\\.29\\.29\\.29)' /run/veladns /etc/veladns"
 
-# Stop the configured Mihomo DNS. Queries must seamlessly reuse their validated
-# real responses; two consecutive failures open the exponential-backoff
-# circuit.
+# Stop Mihomo. Unknown names reuse validated real responses, while proxy
+# mappings must fail closed. Sustained failures open the backoff circuit.
 docker stop "$mock_name" >/dev/null
 cached_failover_answer=$(docker exec "$client_name" \
   dig +time=3 +tries=1 +short "@$dns_ip" www.google.com A)
 [ -n "$cached_failover_answer" ] || fail "cached validation result was not reused"
 printf '%s\n' "$cached_failover_answer" | grep -q '198\.18\.0\.42' \
   && fail "VelaDNS cached a fake-IP response after AUTO_FORWARD stopped"
-# The proxy path has no pre-resolved answer to reuse, so it must fall
-# back to encrypted real DNS on its own once Mihomo is gone.
-fakeip_first_failover=$(docker exec "$client_name" \
-  dig +time=5 +tries=1 +short "@$dns_ip" www.wikipedia.org A)
-[ -n "$fakeip_first_failover" ] \
-  || fail "proxy domain returned nothing after AUTO_FORWARD stopped"
-printf '%s\n' "$fakeip_first_failover" | grep -q '198\.18\.0\.42' \
-  && fail "proxy domain returned a stale fake-IP after AUTO_FORWARD stopped"
+# Exercise both user and bundled mappings, plus a non-A question. None may
+# return a real answer even though the encrypted resolver remains available.
+for proxy_name in www.wikipedia.org dns.google; do
+  for proxy_type in A TXT; do
+    proxy_failure=$(docker exec "$client_name" \
+      dig +time=5 +tries=1 "@$dns_ip" "$proxy_name" "$proxy_type" +noall +comments +answer)
+    printf '%s\n' "$proxy_failure" | grep -q 'status: SERVFAIL' \
+      || fail "proxy domain fell back after AUTO_FORWARD stopped: $proxy_failure"
+    printf '%s\n' "$proxy_failure" | grep -q 'ANSWER: 0' \
+      || fail "failed proxy query contained an answer: $proxy_failure"
+  done
+done
 
 failover_answer=$(docker exec "$client_name" \
   dig +time=3 +tries=1 +short "@$dns_ip" www.youtube.com A)
@@ -256,7 +259,7 @@ done
 docker start "$mock_name" >/dev/null
 sleep 2
 recovered_answer=$(docker exec "$client_name" \
-  dig +time=3 +tries=1 +short "@$dns_ip" www.twitter.com A)
+  dig +time=3 +tries=1 +short "@$dns_ip" www.wikipedia.org A)
 printf '%s\n' "$recovered_answer" | grep -qx '198.18.0.42' \
   || fail "AUTO_FORWARD did not recover after the backoff probe"
 docker logs "$dns_name" 2>&1 \
@@ -337,11 +340,13 @@ if docker run --rm -e 'LOG_LEVEL=verbose' "$image" >/dev/null 2>&1; then
 fi
 
 # Recreate the resolver without a Mihomo upstream and verify that the default
-# secure real-IP mode starts and never returns the mock fake address.
+# secure real-IP mode starts and proxy mappings still fail closed.
 docker rm -f "$dns_name" >/dev/null
 docker run -d \
   --name "$dns_name" \
   --network "$network" \
+  -v "$rule_overrides/proxy.txt:/usr/share/veladns/rules/proxy.txt:ro" \
+  -v "$rule_overrides/data:/data" \
   "$image" >/dev/null
 dns_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$dns_name")
 
@@ -362,5 +367,12 @@ secure_mode_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$d
 [ -n "$secure_mode_answer" ] || fail "secure real-IP mode returned no A record"
 printf '%s\n' "$secure_mode_answer" | grep -q '198\.18\.0\.42' \
   && fail "secure real-IP mode returned fake-IP"
+
+for proxy_name in www.wikipedia.org dns.google; do
+  proxy_disabled=$(docker exec "$client_name" \
+    dig +time=3 +tries=1 "@$dns_ip" "$proxy_name" A +noall +comments +answer)
+  printf '%s\n' "$proxy_disabled" | grep -q 'status: SERVFAIL' \
+    || fail "proxy domain resolved with AUTO_FORWARD disabled: $proxy_disabled"
+done
 
 printf '%s\n' "ALL TESTS PASSED"

@@ -145,13 +145,12 @@ func TestObservabilityPluginsAreWiredIntoEveryRuntimeMode(t *testing.T) {
 	for name, decisions := range map[string][]string{
 		"foreign-secure.yaml": {
 			"veladns_decision secure_non_cn",
-			"veladns_decision secure_foreign",
+			"veladns_decision proxy_unavailable",
 		},
 		"foreign-mihomo.yaml.tmpl": {
 			"veladns_decision fakeip_attempt",
 			"veladns_decision fakeip_answer",
 			"veladns_decision fallback_reuse_real",
-			"veladns_decision fallback_secure_lookup",
 		},
 	} {
 		source, err := os.ReadFile(filepath.Join("..", "..", "config", name))

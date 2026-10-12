@@ -39,7 +39,7 @@ Requests are evaluated in this order:
 | Decision | Result |
 | --- | --- |
 | Direct | Encrypted, DNSSEC-validated real address |
-| Proxy | Mihomo fake-IP when enabled; encrypted real address on failure or in secure-only mode |
+| Proxy | Mihomo only, with fake-IP for A queries; `SERVFAIL` on failure or when Mihomo is disabled, without fallback |
 | Unknown name | Recursive CN answer, or a discarded and re-resolved encrypted non-CN answer |
 | AAAA | Empty successful response |
 | Private name | `NXDOMAIN` |
@@ -95,13 +95,13 @@ supported. VelaDNS uses TCP for this DNS hop.
 
 When Mihomo is enabled:
 
-- `proxy.txt`-mapped A queries go directly to Mihomo;
+- `proxy.txt`-mapped queries go directly to Mihomo, with fake-IP for A queries;
 - `direct.txt`-mapped queries always use the encrypted, DNSSEC-validating real resolver;
 - unknown names reach Mihomo only after their real response proves non-CN;
 - a validated unknown-name response is reused for fallback with a five-second
   TTL;
-- a `proxy.txt`-mapped name without a saved real response falls back to a new
-  encrypted lookup;
+- `proxy.txt`-mapped names never fall back to real resolution; an unavailable,
+  open-circuit, or disabled Mihomo results in `SERVFAIL`;
 - five consecutive failures open the circuit; each query has two 800 ms
   attempts, and jittered retry delay is capped at 30 seconds;
 - a half-open probe restores forwarding automatically.
@@ -184,7 +184,13 @@ VelaDNS exposes two domain mappings:
 | Mapping | User-maintained file | Built-in base | Result |
 | --- | --- | --- | --- |
 | Direct | `direct.txt` | None | Encrypted, DNSSEC-validated real address, bypassing fake-IP |
-| Proxy | `proxy.txt` | Pinned proxy rules | Mihomo fake-IP with encrypted real fallback |
+| Proxy | `proxy.txt` | Pinned proxy rules | Mihomo only; `SERVFAIL` when unavailable, without real-address fallback |
+
+Both user and bundled proxy rules follow this policy. Explicit `direct.txt`
+rules take precedence when a name matches both mappings. Non-A questions also
+go only to Mihomo; AAAA still receives an empty successful response globally.
+Port `5304` always provides real resolution for Mihomo and should not be used
+as a client fallback DNS server.
 
 These two `/data` files contain domain rules only; IP addresses and CIDRs do
 not belong in them. `real-ip.txt`, `overseas.txt`, and `domestic.txt` are not
