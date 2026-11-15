@@ -150,9 +150,10 @@ A failed child restarts with a jittered delay capped at 30 seconds.
 | `/plugins/veladns/dependencies` | JSON snapshot of components and DoH providers |
 
 A failed validating or recursive Unbound reports `degraded`; a stale supervisor,
-stopped MosDNS, or unavailable DoH bridge reports unhealthy. The container
-health check calls `readyz` and then performs a real A query through
-`127.0.0.1:5304`, so HTTP state alone is not considered sufficient.
+stopped MosDNS, or unavailable DoH bridge reports unhealthy. The image does not
+define a Docker health check by default. To check manually, run
+`docker exec <container> /usr/local/bin/veladns-healthcheck`; it calls `readyz`
+and then performs a real A query through `127.0.0.1:5304`.
 
 ## Metrics
 

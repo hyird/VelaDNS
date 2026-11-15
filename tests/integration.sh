@@ -40,9 +40,9 @@ mkdir -p "$rule_overrides/data"
 printf 'full:fakeip-first.test\nfull:www.wikipedia.org\n' \
   >"$rule_overrides/data/proxy.txt"
 
-docker image inspect -f '{{json .Config.Healthcheck.Test}}' "$image" \
-  | grep -q 'veladns-healthcheck' \
-  || fail "image does not define the VelaDNS health check"
+docker image inspect -f '{{json .Config.Healthcheck}}' "$image" \
+  | grep -qx 'null' \
+  || fail "image unexpectedly defines a Docker health check"
 
 # Model a Mihomo DNS service on a custom port.
 docker run -d \

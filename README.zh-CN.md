@@ -142,8 +142,9 @@ Go 入口进程分别监督 MosDNS 和两个 Unbound 进程。子进程退出后
 | `/plugins/veladns/dependencies` | 组件和 DoH 提供商状态的 JSON 快照 |
 
 验证型或递归型 Unbound 故障时状态为 `degraded`；supervisor 状态过期、MosDNS
-停止或 DoH 网桥不可用时状态为 unhealthy。容器健康检查会先调用 `readyz`，
-再通过 `127.0.0.1:5304` 执行一次真实 A 查询，因此不会只依赖 HTTP 状态。
+停止或 DoH 网桥不可用时状态为 unhealthy。镜像默认不定义 Docker 健康检查。
+可通过 `docker exec <容器名> /usr/local/bin/veladns-healthcheck` 手动检查：
+该命令先调用 `readyz`，再通过 `127.0.0.1:5304` 执行一次真实 A 查询。
 
 ## 指标
 
