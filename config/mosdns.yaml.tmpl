@@ -126,6 +126,12 @@ plugins:
           - qtype 28
         exec: reject 0
       - matches:
+          - qtype 65
+        exec: veladns_decision rejected_https
+      - matches:
+          - qtype 65
+        exec: reject 0
+      - matches:
           - qname $private_domains
         exec: veladns_decision rejected_private
       - matches:

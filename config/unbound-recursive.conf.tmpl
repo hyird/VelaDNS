@@ -53,9 +53,10 @@ server:
   qname-minimisation: yes
   qname-minimisation-strict: no
   deny-any: yes
-  # Plaintext recursion invites spoofed replies. These raise the cost of
-  # winning that race without pretending it cannot happen.
-  use-caps-for-id: yes
+  # Mainland Chinese authoritative/GSLB servers frequently mishandle 0x20 case
+  # randomization, causing fallback timeouts. Recursive replies here are only
+  # used as a CN CIDR verdict and never returned for non-CN domains.
+  use-caps-for-id: no
   unwanted-reply-threshold: 10000000
   outbound-msg-retry: 2
 
