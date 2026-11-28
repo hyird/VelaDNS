@@ -91,6 +91,12 @@ plugins:
   - tag: classify_path
     type: sequence
     args:
+      # Only IPv4 A answers can match the CN CIDR table. Non-A queries
+      # would always discard the recursive result, so route them directly
+      # through the encrypted validating path.
+      - matches:
+          - '!qtype 1'
+        exec: goto secure_real_path
       # PaoPaoDNS-style classification, with its split between the resolver that
       # decides CN membership and the one that produces the answer.
       - exec: $classify_lookup

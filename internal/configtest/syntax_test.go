@@ -306,6 +306,22 @@ func TestAppleDomainsUseDirectPath(t *testing.T) {
 	}
 }
 
+func TestConnectivityCheckDomainsUseDirectPath(t *testing.T) {
+	path := filepath.Join("..", "..", "config", "defaults", "direct.txt")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"domain:msftncsi.com",
+		"full:www.msftconnecttest.com",
+	} {
+		if !strings.Contains(string(content), required) {
+			t.Errorf("direct.txt is missing connectivity check rule %q", required)
+		}
+	}
+}
+
 func TestForeignDoHEndpointsUseBundledProxyPath(t *testing.T) {
 	direct, err := os.ReadFile(filepath.Join("..", "..", "config", "defaults", "direct.txt"))
 	if err != nil {
@@ -360,6 +376,11 @@ func TestUnknownDomainsUseRealIPClassification(t *testing.T) {
 	// through, so the classifier must discard it and re-resolve before the
 	// client can be handed anything.
 	classifier := config[strings.Index(config, "tag: classify_path"):]
+	nonA := strings.Index(classifier, "- '!qtype 1'\n        exec: goto secure_real_path")
+	classifyLookup := strings.Index(classifier, "exec: $classify_lookup")
+	if nonA < 0 || classifyLookup < 0 || nonA > classifyLookup {
+		t.Error("classify_path must short-circuit non-A queries to secure_real_path before $classify_lookup")
+	}
 	discard := strings.Index(classifier, "exec: drop_resp")
 	reresolve := strings.Index(classifier, "exec: $forward_unbound")
 	handoff := strings.Index(classifier, "exec: goto validated_foreign_path")

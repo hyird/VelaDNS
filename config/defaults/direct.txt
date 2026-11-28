@@ -34,3 +34,5 @@ domain:itunes.com
 domain:mac.com
 domain:me.com
 domain:mzstatic.com
+domain:msftncsi.com
+full:www.msftconnecttest.com
