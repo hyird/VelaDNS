@@ -465,7 +465,7 @@ VELADNS_TEST(unbound_client_async_resolve_and_timeout_cancel) {
         srv_io.run();
     });
 
-    asio::io_context client_io(asio::config_from_concurrency_hint(ASIO_CONCURRENCY_HINT_UNSAFE_IO));
+    asio::io_context client_io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
     veladns::logger log(veladns::log_level::error);
     veladns::unbound_client ub(client_io, log);
     veladns::unbound_options opts;

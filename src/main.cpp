@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
 
     // Coordinator io_context runs on main thread: handles shutdown signals and background
     // /data inotify rule sanitization & atomic mailbox publication (off all worker threads).
-    asio::io_context coord_io(asio::config_from_concurrency_hint(ASIO_CONCURRENCY_HINT_UNSAFE_IO));
+    asio::io_context coord_io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
     std::vector<std::string> proxy_includes;
     const std::string bundled_proxy = (std::filesystem::path(cfg.bundled_rules_dir_) / "proxy.txt").string();

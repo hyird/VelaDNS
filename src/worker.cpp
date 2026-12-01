@@ -80,7 +80,7 @@ dns_worker::dns_worker(
     all_metrics_(all_metrics),
     log_(log),
     enable_startup_probes_(enable_startup_probes),
-    io_(asio::config_from_concurrency_hint(ASIO_CONCURRENCY_HINT_UNSAFE_IO)),
+    io_(ASIO_CONCURRENCY_HINT_UNSAFE_IO),
     main_udp_(io_),
     main_tcp_(io_),
     secure_udp_(io_),

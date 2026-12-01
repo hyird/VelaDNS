@@ -30,10 +30,11 @@ public:
 
     struct key_hash final {
         std::size_t operator()(const key& k) const noexcept {
-            std::size_t h = std::hash<std::string>{}(k.qname_);
-            h ^= (static_cast<std::size_t>(k.qtype_) << 16) | k.qclass_;
+            std::uint64_t h = std::hash<std::string>{}(k.qname_);
+            h ^= (static_cast<std::uint64_t>(k.qtype_) << 16) | k.qclass_;
             h *= 0x9e3779b97f4a7c15ULL;
-            return h ^ (h >> 32);
+            h ^= (h >> 32);
+            return static_cast<std::size_t>(h);
         }
     };
 
