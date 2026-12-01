@@ -20,7 +20,6 @@ fail() {
   printf 'FAIL: %s\n' "$*" >&2
   docker inspect -f '{{json .State}}' "$dns_name" >&2 2>/dev/null || true
   docker logs "$dns_name" >&2 || true
-  docker exec "$dns_name" ps -ef >&2 2>/dev/null || true
   docker exec "$dns_name" /usr/local/bin/veladns healthcheck >&2 2>/dev/null || true
   if [ -n "${dns_ip:-}" ]; then
     docker exec "$client_name" \
@@ -67,6 +66,11 @@ docker run -d \
 
 dns_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$dns_name")
 
+# Verify pure FROM scratch image ships no shell inside the runtime container.
+if docker exec "$dns_name" /bin/sh -c true >/dev/null 2>&1; then
+  fail "scratch image unexpectedly contains /bin/sh"
+fi
+
 docker run -d \
   --name "$client_name" \
   --network "$network" \
@@ -107,9 +111,10 @@ printf '%s\n' "$fakeip_first_answer" | grep -qx '198.18.0.42' \
   || fail "proxy domain did not reach Mihomo directly: $fakeip_first_answer"
 
 # Rule files are watched in-process without restarting the single veladns process.
-veladns_pid_before_reload=$(docker exec "$dns_name" pidof veladns)
-docker exec "$dns_name" sh -c \
-  'printf "full:fakeip-first.test\nfull:www.wikipedia.org\nfull:hot-reload.test\nfull:bad domain\n" > /data/proxy.txt'
+veladns_pid_before_reload=$(docker inspect -f '{{.State.Pid}}' "$dns_name")
+printf 'full:fakeip-first.test\nfull:www.wikipedia.org\nfull:hot-reload.test\nfull:bad domain\n' \
+  >"$rule_overrides/data/.proxy.tmp"
+mv -f "$rule_overrides/data/.proxy.tmp" "$rule_overrides/data/proxy.txt"
 hot_reload_answer=
 i=0
 while [ "$i" -lt 10 ]; do
@@ -124,10 +129,10 @@ while [ "$i" -lt 10 ]; do
 done
 [ "$hot_reload_answer" = '198.18.0.42' ] \
   || fail "proxy rule was not hot-reloaded"
-docker exec "$dns_name" sh -c \
-  'grep -qx "full:hot-reload.test" /data/proxy.txt && ! grep -q "bad domain" /data/proxy.txt' \
+grep -qx 'full:hot-reload.test' "$rule_overrides/data/proxy.txt" \
+  && ! grep -q 'bad domain' "$rule_overrides/data/proxy.txt" \
   || fail "invalid proxy rule was not filtered"
-veladns_pid_after_reload=$(docker exec "$dns_name" pidof veladns)
+veladns_pid_after_reload=$(docker inspect -f '{{.State.Pid}}' "$dns_name")
 [ "$veladns_pid_after_reload" = "$veladns_pid_before_reload" ] \
   || fail "VelaDNS restarted instead of hot-reloading rules"
 
@@ -180,11 +185,11 @@ tcp_answer=$(docker exec "$client_name" dig +tcp +time=3 +tries=1 +short "@$dns_
 docker exec "$dns_name" /usr/local/bin/veladns healthcheck \
   || fail "container health check failed"
 
-readyz=$(docker exec "$dns_name" wget -q -T 3 -O - http://127.0.0.1:5308/readyz)
+readyz=$(docker exec "$client_name" wget -q -T 3 -O - "http://$dns_ip:5308/readyz")
 printf '%s\n' "$readyz" | grep -qx 'ok' \
   || fail "readyz endpoint did not return ok: $readyz"
 
-metrics=$(docker exec "$dns_name" wget -q -T 3 -O - http://127.0.0.1:5308/metrics)
+metrics=$(docker exec "$client_name" wget -q -T 3 -O - "http://$dns_ip:5308/metrics")
 printf '%s\n' "$metrics" | grep -q 'veladns_queries_total{listener="main"}' \
   || fail "main listener metrics were not exported"
 printf '%s\n' "$metrics" | grep -q 'veladns_queries_total{listener="secure"}' \
@@ -276,6 +281,12 @@ fi
 if docker run --rm -e 'VELADNS_WORKERS=0' "$image" >/dev/null 2>&1; then
   fail "invalid VELADNS_WORKERS was accepted"
 fi
+
+# Verify clean PID 1 SIGTERM handling (exit 0 without tini).
+docker stop -t 10 "$dns_name" >/dev/null
+stop_exit=$(docker inspect -f '{{.State.ExitCode}}' "$dns_name")
+[ "$stop_exit" -eq 0 ] \
+  || fail "VelaDNS did not exit cleanly on SIGTERM as PID 1 (exit=$stop_exit)"
 
 # Recreate without Mihomo and verify secure real-IP mode + fail-closed proxy.
 docker rm -f "$dns_name" >/dev/null

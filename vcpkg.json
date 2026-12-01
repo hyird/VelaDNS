@@ -1,0 +1,16 @@
+{
+  "name": "veladns",
+  "version-string": "6.0.0",
+  "dependencies": [
+    "asio",
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": [
+        "openssl",
+        "http2"
+      ]
+    },
+    "unbound"
+  ]
+}

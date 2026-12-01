@@ -1,7 +1,13 @@
 .env
+.cache/
+build/
+build-*/
+vcpkg/
 data/*
 !data/.gitkeep
 *.log
 *.tmp
 .test-assets/*
 !.test-assets/.gitkeep
+.prebuilt/*
+!.prebuilt/.gitkeep

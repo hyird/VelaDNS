@@ -1,5 +1,7 @@
 #include "curl_multi_asio.hpp"
 
+#include <cstdlib>
+#include <filesystem>
 #include <utility>
 
 namespace veladns {
@@ -7,6 +9,30 @@ namespace veladns {
 namespace {
 
 constexpr std::size_t max_doh_response_bytes = 65535;
+
+std::string detect_ca_bundle_path() {
+    auto is_usable_file = [](const char* path) -> bool {
+        if (path == nullptr || *path == '\0') {
+            return false;
+        }
+        std::error_code ec;
+        return std::filesystem::is_regular_file(path, ec) && !ec;
+    };
+
+    if (const char* env_ca = std::getenv("SSL_CERT_FILE"); is_usable_file(env_ca)) {
+        return std::string(env_ca);
+    }
+    for (const char* candidate : {
+             "/etc/ssl/certs/ca-certificates.crt",
+             "/etc/ssl/cert.pem",
+             "/etc/pki/tls/certs/ca-bundle.crt",
+         }) {
+        if (is_usable_file(candidate)) {
+            return std::string(candidate);
+        }
+    }
+    return {};
+}
 
 }  // namespace
 
@@ -27,7 +53,8 @@ curl_multi_asio::transfer::~transfer() {
 
 curl_multi_asio::curl_multi_asio(asio::io_context& io) :
     io_(io),
-    timer_(io) {
+    timer_(io),
+    ca_bundle_path_(detect_ca_bundle_path()) {
     multi_ = curl_multi_init();
     if (multi_ != nullptr) {
         curl_multi_setopt(multi_, CURLMOPT_SOCKETFUNCTION, &curl_multi_asio::socket_cb);
@@ -222,8 +249,8 @@ void curl_multi_asio::check_multi_info() {
             continue;
         }
         auto tr = it->second;
-        curl_multi_remove_handle(multi_, easy);
         transfers_.erase(it);
+        curl_multi_remove_handle(multi_, easy);
 
         long status = 0;
         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
@@ -273,6 +300,9 @@ asio::awaitable<http_post_result> curl_multi_asio::async_post_doh(std::string ur
     curl_easy_setopt(tr->easy_, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(tr->easy_, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(tr->easy_, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    if (!ca_bundle_path_.empty()) {
+        curl_easy_setopt(tr->easy_, CURLOPT_CAINFO, ca_bundle_path_.c_str());
+    }
     curl_easy_setopt(tr->easy_, CURLOPT_PROXY, "");
     curl_easy_setopt(tr->easy_, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(tr->easy_, CURLOPT_NOSIGNAL, 1L);

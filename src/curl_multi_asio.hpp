@@ -78,6 +78,7 @@ private:
     asio::io_context& io_;
     CURLM* multi_{nullptr};
     asio::steady_timer timer_;
+    std::string ca_bundle_path_{};
     bool stopping_{false};
     std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
     std::unordered_map<curl_socket_t, std::shared_ptr<socket_entry>> sockets_{};

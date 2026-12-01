@@ -457,7 +457,7 @@ asio::awaitable<void> doh_upstream::async_probe_half_open(permit p) {
     co_return;
 }
 
-asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<std::uint8_t> wire_query) {
+asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<std::uint8_t> wire_query, bool allow_inline_probe) {
     doh_exchange_result out;
     const auto started = clock_type::now();
 
@@ -467,7 +467,7 @@ asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<st
         out.error_ = tag_ + " retry is in exponential backoff";
         co_return out;
     }
-    if (p.probe_) {
+    if (p.probe_ && !allow_inline_probe) {
         asio::co_spawn(io_, async_probe_half_open(p), asio::detached);
         record_observation(false, true, std::chrono::microseconds(0));
         out.error_ = tag_ + " retry probe scheduled asynchronously";
@@ -477,6 +477,7 @@ asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<st
     auto alive = alive_;
     const std::string dial_ip = co_await resolve_dial_ip();
     if (!*alive) {
+        release(p);
         out.canceled_ = true;
         out.error_ = "canceled";
         co_return out;
@@ -496,9 +497,10 @@ asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<st
         wire_query[1] = 0;
     }
 
-    const std::string connect_to = spec_.server_name_ + ":443:" + dial_ip + ":443";
+    const std::string connect_to = spec_.server_name_.empty() ? std::string{} : (spec_.server_name_ + ":443:" + dial_ip + ":443");
     auto http_res = co_await curl_.async_post_doh(spec_.url_, connect_to, std::move(wire_query), std::chrono::milliseconds(1500), std::chrono::milliseconds(3000));
     if (!*alive) {
+        release(p);
         out.canceled_ = true;
         out.error_ = "canceled";
         co_return out;
@@ -537,6 +539,9 @@ asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<st
     rewrite_id_and_clamp_ttl(http_res.body_, orig_id);
     succeed();
     record_observation(true, false, elapsed);
+    if (p.probe_) {
+        log_.info("encrypted upstream %s recovered", tag_.c_str());
+    }
     out.ok_ = true;
     out.response_ = std::move(http_res.body_);
     co_return out;
@@ -549,7 +554,8 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, worker_metrics& 
     log_(log),
     curl_(io),
     udp_sock_(io),
-    tcp_acceptor_(io) {
+    tcp_acceptor_(io),
+    startup_retry_timer_(io) {
     if (cfg_.auto_enabled_) {
         bootstrap_client_ = std::make_unique<tcp_dns_client>(io_, cfg_.auto_host_, cfg_.auto_port_);
     }
@@ -559,6 +565,8 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, worker_metrics& 
         auto_tier.name_ = "auto-forward";
         auto_tier.budget_ = doh_auto_tier_budget;
         auto_tier.stagger_delay_ = doh_auto_stagger_delay;
+
+        doh_tier_spec auto_tier_inline = auto_tier;
 
         std::vector<doh_upstream::spec> auto_specs = {
             {doh_upstream_id::nextdns_auto, "https://dns.nextdns.io", "dns.nextdns.io", true, {}},
@@ -571,16 +579,22 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, worker_metrics& 
             doh_upstream* raw = u.get();
             upstreams_.push_back(std::move(u));
             auto_tier.resolvers_.push_back([raw](std::vector<std::uint8_t> q) -> asio::awaitable<doh_exchange_result> {
-                co_return co_await raw->async_exchange(std::move(q));
+                co_return co_await raw->async_exchange(std::move(q), false);
+            });
+            auto_tier_inline.resolvers_.push_back([raw](std::vector<std::uint8_t> q) -> asio::awaitable<doh_exchange_result> {
+                co_return co_await raw->async_exchange(std::move(q), true);
             });
         }
         tiers_.push_back(std::move(auto_tier));
+        inline_probe_tiers_.push_back(std::move(auto_tier_inline));
     }
 
     doh_tier_spec direct_tier;
     direct_tier.name_ = "direct";
     direct_tier.budget_ = std::chrono::milliseconds(0);
     direct_tier.stagger_delay_ = doh_direct_stagger_delay;
+
+    doh_tier_spec direct_tier_inline = direct_tier;
 
     std::vector<doh_upstream::spec> direct_specs = {
         {doh_upstream_id::cloudflare_direct, "https://cloudflare-dns.com/dns-query", "cloudflare-dns.com", false, {"104.16.248.249", "104.16.249.249"}},
@@ -592,10 +606,14 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, worker_metrics& 
         doh_upstream* raw = u.get();
         upstreams_.push_back(std::move(u));
         direct_tier.resolvers_.push_back([raw](std::vector<std::uint8_t> q) -> asio::awaitable<doh_exchange_result> {
-            co_return co_await raw->async_exchange(std::move(q));
+            co_return co_await raw->async_exchange(std::move(q), false);
+        });
+        direct_tier_inline.resolvers_.push_back([raw](std::vector<std::uint8_t> q) -> asio::awaitable<doh_exchange_result> {
+            co_return co_await raw->async_exchange(std::move(q), true);
         });
     }
     tiers_.push_back(std::move(direct_tier));
+    inline_probe_tiers_.push_back(std::move(direct_tier_inline));
 }
 
 doh_bridge::~doh_bridge() {
@@ -664,35 +682,78 @@ asio::awaitable<void> doh_bridge::run_startup_probes() {
     if (upstreams_.empty() || stopping_) {
         co_return;
     }
-    struct barrier final {
-        std::size_t remaining_{0};
-        asio::steady_timer done_;
 
-        barrier(asio::io_context& io_ctx, std::size_t n) :
-            remaining_(n),
-            done_(io_ctx) {
-            done_.expires_at(std::chrono::steady_clock::time_point::max());
-        }
-    };
-    auto b = std::make_shared<barrier>(io_, upstreams_.size());
     auto alive = alive_;
+    auto run_wave = [this, alive](const std::vector<doh_upstream*>& targets) -> asio::awaitable<std::vector<doh_upstream*>> {
+        std::vector<doh_upstream*> failed;
+        if (targets.empty() || !*alive || stopping_) {
+            co_return failed;
+        }
+        struct barrier final {
+            std::size_t remaining_{0};
+            asio::steady_timer done_;
+            std::vector<doh_upstream*> failed_{};
+
+            barrier(asio::io_context& io_ctx, std::size_t n) :
+                remaining_(n),
+                done_(io_ctx) {
+                done_.expires_at(std::chrono::steady_clock::time_point::max());
+            }
+        };
+        auto b = std::make_shared<barrier>(io_, targets.size());
+        for (doh_upstream* raw : targets) {
+            asio::co_spawn(
+                io_,
+                [raw, b, alive]() -> asio::awaitable<void> {
+                bool ok = true;
+                if (*alive) {
+                    ok = co_await raw->async_probe_startup();
+                }
+                if (!ok) {
+                    b->failed_.push_back(raw);
+                }
+                if (--b->remaining_ == 0) {
+                    b->done_.cancel();
+                }
+                co_return;
+            },
+                asio::detached);
+        }
+        std::error_code ec;
+        co_await b->done_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        co_return std::move(b->failed_);
+    };
+
+    std::vector<doh_upstream*> initial_targets;
+    initial_targets.reserve(upstreams_.size());
     for (auto& u : upstreams_) {
-        doh_upstream* raw = u.get();
-        asio::co_spawn(
-            io_,
-            [raw, b, alive]() -> asio::awaitable<void> {
-            if (*alive) {
-                (void)co_await raw->async_probe_startup();
-            }
-            if (--b->remaining_ == 0) {
-                b->done_.cancel();
-            }
-            co_return;
-        },
-            asio::detached);
+        initial_targets.push_back(u.get());
     }
-    std::error_code ec;
-    co_await b->done_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+
+    auto failed = co_await run_wave(initial_targets);
+    if (!*alive || stopping_ || failed.empty()) {
+        co_return;
+    }
+
+    // Retry once after a short delay to absorb container veth/bridge link-up or
+    // sidecar startup races without waiting for the first user DNS query.
+    startup_retry_timer_.expires_after(std::chrono::milliseconds(1500));
+    std::error_code wait_ec;
+    co_await startup_retry_timer_.async_wait(asio::redirect_error(asio::use_awaitable, wait_ec));
+    if (!*alive || stopping_ || wait_ec) {
+        co_return;
+    }
+
+    std::vector<doh_upstream*> retry_targets;
+    retry_targets.reserve(failed.size());
+    for (doh_upstream* raw : failed) {
+        if (raw->is_in_backoff()) {
+            retry_targets.push_back(raw);
+        }
+    }
+    if (!retry_targets.empty()) {
+        (void)co_await run_wave(retry_targets);
+    }
     co_return;
 }
 
@@ -704,6 +765,7 @@ void doh_bridge::stop() noexcept {
     stopping_ = true;
     up_ = false;
     metrics_.doh_bridge_up_.store(false, std::memory_order_relaxed);
+    startup_retry_timer_.cancel();
     std::error_code ec;
     udp_sock_.close(ec);
     tcp_acceptor_.close(ec);
@@ -724,7 +786,15 @@ void doh_bridge::warn_unavailable(const std::string& err) {
 }
 
 asio::awaitable<std::vector<std::uint8_t>> doh_bridge::handle_dns_wire(std::vector<std::uint8_t> req) {
-    auto res = co_await execute_doh_tiers(io_, tiers_, req, doh_total_timeout);
+    bool all_in_backoff = !upstreams_.empty();
+    for (const auto& u : upstreams_) {
+        if (!u->is_in_backoff()) {
+            all_in_backoff = false;
+            break;
+        }
+    }
+    const auto& active_tiers = all_in_backoff ? inline_probe_tiers_ : tiers_;
+    auto res = co_await execute_doh_tiers(io_, active_tiers, req, doh_total_timeout);
     if (res.ok_ && !res.response_.empty()) {
         co_return std::move(res.response_);
     }

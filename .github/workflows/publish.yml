@@ -15,50 +15,245 @@ concurrency:
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/veladns
+  VELADNS_VERSION: '6.0.0'
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.cache/vcpkg/archives
 
 jobs:
+  resolve_toolchain:
+    name: Resolve latest LLVM musl toolchain and vcpkg
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.resolve.outputs.release }}
+      sha256_x64: ${{ steps.resolve.outputs.sha256_x64 }}
+      sha256_arm64: ${{ steps.resolve.outputs.sha256_arm64 }}
+      sha256_arm: ${{ steps.resolve.outputs.sha256_arm }}
+      vcpkg_commit: ${{ steps.resolve.outputs.vcpkg_commit }}
+    steps:
+      - name: Resolve latest clang-cross release, checksums, and vcpkg commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_json="$(gh api repos/cross-tools/clang-cross/releases/latest)"
+          release="$(jq -er '.tag_name' <<< "$release_json")"
+          [[ "$release" =~ ^[A-Za-z0-9._-]+$ ]]
+
+          fetch_sha() {
+            local asset="$1"
+            jq -e --arg name "$asset" '.assets | any(.name == $name)' <<< "$release_json" >/dev/null
+            jq -e --arg name "$asset.sha256" '.assets | any(.name == $name)' <<< "$release_json" >/dev/null
+            local checksum sha
+            checksum="$(curl -fsSL "https://github.com/cross-tools/clang-cross/releases/download/$release/$asset.sha256")"
+            read -r sha _ <<< "$checksum"
+            [[ "$sha" =~ ^[[:xdigit:]]{64}$ ]]
+            printf '%s' "${sha,,}"
+          }
+
+          sha256_x64="$(fetch_sha x86_64-unknown-linux-musl.tar.xz)"
+          sha256_arm64="$(fetch_sha aarch64-unknown-linux-musl.tar.xz)"
+          sha256_arm="$(fetch_sha armv7-unknown-linux-musleabihf.tar.xz)"
+
+          vcpkg_commit="$(gh api repos/microsoft/vcpkg/commits/HEAD --jq '.sha')"
+          [[ "$vcpkg_commit" =~ ^[[:xdigit:]]{40}$ ]]
+
+          {
+            echo "release=$release"
+            echo "sha256_x64=$sha256_x64"
+            echo "sha256_arm64=$sha256_arm64"
+            echo "sha256_arm=$sha256_arm"
+            echo "vcpkg_commit=${vcpkg_commit,,}"
+          } >> "$GITHUB_OUTPUT"
+
+  style:
+    name: clang-format
+    needs: resolve_toolchain
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup LLVM clang-format
+        uses: ./.github/actions/setup-llvm
+        with:
+          toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
+          toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256_x64 }}
+          target-triple: x86_64-unknown-linux-musl
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          clang-format --version
+          mapfile -t files < <(git ls-files '*.h' '*.hpp' '*.inl' '*.cpp')
+          printf '%s\0' "${files[@]}" | xargs -0 -n 80 clang-format --dry-run --Werror
+
+  build:
+    name: musl static (${{ matrix.arch_key }})
+    needs: resolve_toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_key: amd64
+            target_triple: x86_64-unknown-linux-musl
+            triplet: x64-linux-musl
+            host_triplet: x64-linux-musl
+            sha_key: sha256_x64
+            run_tests: true
+            elf_machine: x86-64
+          - arch_key: arm64
+            target_triple: aarch64-unknown-linux-musl
+            triplet: arm64-linux-musl
+            host_triplet: x64-linux
+            sha_key: sha256_arm64
+            run_tests: false
+            elf_machine: aarch64
+          - arch_key: armv7
+            target_triple: armv7-unknown-linux-musleabihf
+            triplet: arm-linux-musl
+            host_triplet: x64-linux
+            sha_key: sha256_arm
+            run_tests: false
+            elf_machine: ARM
+    env:
+      VCPKG_FORCE_SYSTEM_BINARIES: '1'
+      VCPKG_TARGET_TRIPLET: ${{ matrix.triplet }}
+      VCPKG_HOST_TRIPLET: ${{ matrix.host_triplet }}
+      VCPKG_OVERLAY_TRIPLETS: ${{ github.workspace }}/cmake/triplets
+      VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/cmake/ports
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup musl build
+        id: setup
+        uses: ./.github/actions/setup-build
+        with:
+          toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
+          toolchain-sha256: ${{ needs.resolve_toolchain.outputs[matrix.sha_key] }}
+          target-triple: ${{ matrix.target_triple }}
+          triplet: ${{ matrix.triplet }}
+          vcpkg-commit: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
+
+      - name: Configure static Release (LTO)
+        run: |
+          set -euo pipefail
+          enable_tests=OFF
+          if [ "${{ matrix.run_tests }}" = "true" ]; then
+            enable_tests=ON
+          fi
+          cmake -S . -B build/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DVELADNS_ENABLE_TESTS="$enable_tests" \
+            -DVELADNS_VERSION="$VELADNS_VERSION" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/llvm.cmake" \
+            -DVCPKG_TARGET_TRIPLET="$VCPKG_TARGET_TRIPLET" \
+            -DVCPKG_HOST_TRIPLET="$VCPKG_HOST_TRIPLET"
+
+      - name: Save vcpkg binary cache
+        if: ${{ !cancelled() && steps.setup.outputs.vcpkg-cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.setup.outputs.vcpkg-cache-key }}
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          cmake --build build/ci --parallel "$(nproc)"
+          ccache --show-stats
+
+      - name: Run unit tests (static musl)
+        if: matrix.run_tests
+        run: |
+          set -euo pipefail
+          ctest --test-dir build/ci --output-on-failure --no-tests=error
+          ./build/ci/veladns version | grep -Fx "$VELADNS_VERSION"
+
+      - name: Strip and verify full-static ELF binary
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/linux-${{ matrix.arch_key }}"
+          cp build/ci/veladns "dist/linux-${{ matrix.arch_key }}/veladns"
+          "$VELADNS_MUSL_ROOT/bin/llvm-strip" -s "dist/linux-${{ matrix.arch_key }}/veladns"
+          bin="dist/linux-${{ matrix.arch_key }}/veladns"
+          file_out="$(file "$bin")"
+          printf '%s\n' "$file_out"
+          printf '%s\n' "$file_out" | grep -q 'statically linked'
+          printf '%s\n' "$file_out" | grep -qi "${{ matrix.elf_machine }}"
+          ! readelf -l "$bin" | grep -q 'INTERP'
+          readelf -l "$bin" | grep -A1 'GNU_STACK' | grep -q '200000'
+          ls -lh "$bin"
+
+      - name: Save compiler cache
+        if: ${{ !cancelled() && steps.setup.outputs.compiler-cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.setup.outputs.compiler-cache-key }}
+
+      - name: Upload static binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veladns-linux-${{ matrix.arch_key }}
+          path: dist/linux-${{ matrix.arch_key }}/veladns
+          retention-days: 1
+
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    name: integration (linux/amd64)
+    needs: [style, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Install C++20 build and test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake g++ ninja-build pkg-config \
-            libasio-dev libcurl4-openssl-dev libunbound-dev
+      - name: Download static amd64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: veladns-linux-amd64
+          path: .prebuilt/linux-amd64
 
-      - name: Build and run C++ unit tests (ASan + UBSan)
-        run: |
-          cmake -S . -B build-asan -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DVELADNS_ENABLE_TESTS=ON \
-            -DVELADNS_ENABLE_SANITIZERS=ON \
-            -DVELADNS_WARNINGS_AS_ERROR=ON \
-            -DVELADNS_VERSION=6.0.0-test
-          cmake --build build-asan -j"$(nproc)"
-          ctest --test-dir build-asan --output-on-failure
-          ./build-asan/veladns version | grep -Fx '6.0.0-test'
+      - name: Set executable permission
+        run: chmod 0755 .prebuilt/linux-amd64/veladns
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build test image
+      - name: Build pure scratch test image
         uses: docker/build-push-action@v7
         with:
           context: .
           load: true
           tags: veladns:test
           platforms: linux/amd64
-          cache-from: type=gha,scope=linux-amd64
-          cache-to: type=gha,mode=max,scope=linux-amd64
+          build-args: VELADNS_VERSION=${{ env.VELADNS_VERSION }}
 
-      - name: Verify optimized image shape
+      - name: Verify single-layer scratch image shape
         run: |
           layers="$(docker image inspect veladns:test --format '{{len .RootFS.Layers}}')"
           size="$(docker image inspect veladns:test --format '{{.Size}}')"
@@ -70,8 +265,9 @@ jobs:
 
   architecture-smoke:
     name: smoke (${{ matrix.platform }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    needs: [style, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -79,12 +275,23 @@ jobs:
       matrix:
         include:
           - platform: linux/arm64
+            arch_key: arm64
             tag: arm64
           - platform: linux/arm/v7
+            arch_key: armv7
             tag: arm-v7
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+
+      - name: Download static binary
+        uses: actions/download-artifact@v4
+        with:
+          name: veladns-linux-${{ matrix.arch_key }}
+          path: .prebuilt/linux-${{ matrix.arch_key }}
+
+      - name: Set executable permission
+        run: chmod 0755 ".prebuilt/linux-${{ matrix.arch_key }}/veladns"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -92,30 +299,28 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build architecture smoke image
+      - name: Build pure scratch smoke image
         uses: docker/build-push-action@v7
         with:
           context: .
           load: true
           tags: veladns:${{ matrix.tag }}
           platforms: ${{ matrix.platform }}
-          cache-from: type=gha,scope=${{ matrix.tag }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.tag }}
+          build-args: VELADNS_VERSION=${{ env.VELADNS_VERSION }}
 
-      - name: Execute VelaDNS under QEMU
+      - name: Execute static VelaDNS under QEMU
         run: |
           docker run --rm \
             --platform "${{ matrix.platform }}" \
-            --entrypoint /usr/local/bin/veladns \
-            "veladns:${{ matrix.tag }}" version | grep -Fx '6.0.0'
+            "veladns:${{ matrix.tag }}" version | grep -Fx "$VELADNS_VERSION"
 
   publish:
     needs:
       - test
       - architecture-smoke
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -124,8 +329,23 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Download all static binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: veladns-linux-*
+          path: .prebuilt
+          merge-multiple: false
+
+      - name: Normalize prebuilt binary paths
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64 armv7; do
+            mkdir -p ".prebuilt/linux-${arch}"
+            mv ".prebuilt/veladns-linux-${arch}/veladns" ".prebuilt/linux-${arch}/veladns"
+            chmod 0755 ".prebuilt/linux-${arch}/veladns"
+            rmdir ".prebuilt/veladns-linux-${arch}"
+          done
+          ls -lh .prebuilt/linux-*/veladns
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -149,7 +369,7 @@ jobs:
             org.opencontainers.image.title=VelaDNS
             org.opencontainers.image.description=Fail-closed anti-pollution split DNS for RouterOS and Mihomo
 
-      - name: Build and publish
+      - name: Build and publish multi-arch pure scratch image
         id: build
         uses: docker/build-push-action@v7
         with:
@@ -158,10 +378,7 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=gha,scope=linux-amd64
-            type=gha,scope=arm64
-            type=gha,scope=arm-v7
+          build-args: VELADNS_VERSION=${{ env.VELADNS_VERSION }}
           provenance: mode=max
           sbom: true
 

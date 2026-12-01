@@ -67,7 +67,7 @@ public:
     doh_upstream(const doh_upstream&) = delete;
     doh_upstream& operator=(const doh_upstream&) = delete;
 
-    [[nodiscard]] asio::awaitable<doh_exchange_result> async_exchange(std::vector<std::uint8_t> wire_query);
+    [[nodiscard]] asio::awaitable<doh_exchange_result> async_exchange(std::vector<std::uint8_t> wire_query, bool allow_inline_probe = false);
     [[nodiscard]] asio::awaitable<bool> async_probe_startup();
     asio::awaitable<void> async_probe_half_open(permit p);
 
@@ -77,6 +77,9 @@ public:
     void fail_startup(clock_type::time_point now = clock_type::now());
     void release(permit p) noexcept;
 
+    [[nodiscard]] bool is_in_backoff() const noexcept {
+        return backoff_step_ > 0;
+    }
     [[nodiscard]] unsigned backoff_step() const noexcept {
         return backoff_step_;
     }
@@ -152,9 +155,11 @@ private:
     std::unique_ptr<tcp_dns_client> bootstrap_client_{};
     std::vector<std::unique_ptr<doh_upstream>> upstreams_{};
     std::vector<doh_tier_spec> tiers_{};
+    std::vector<doh_tier_spec> inline_probe_tiers_{};
 
     asio::ip::udp::socket udp_sock_;
     asio::ip::tcp::acceptor tcp_acceptor_;
+    asio::steady_timer startup_retry_timer_;
     std::unordered_set<std::shared_ptr<asio::ip::tcp::socket>> active_tcp_sockets_{};
     std::uint16_t listen_port_{0};
     bool up_{false};

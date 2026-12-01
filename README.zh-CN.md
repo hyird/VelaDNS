@@ -120,10 +120,35 @@ regexp:^api[0-9]+\.example\.com$
 
 ## 本地构建与测试
 
+参考 Ruvia 的 `mise`（`github:cross-tools/clang-cross`）+ `vcpkg` 全静态 musl 构建：
+
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVELADNS_ENABLE_TESTS=ON -DVELADNS_ENABLE_SANITIZERS=ON
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+  -DVELADNS_ENABLE_TESTS=ON \
+  -DVCPKG_TARGET_TRIPLET=x64-linux-musl \
+  -DVCPKG_HOST_TRIPLET=x64-linux-musl \
+  -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/cmake/llvm.cmake"
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
+```
+
+系统库 ASan/UBSan 调试构建：
+
+```sh
+cmake -S . -B build-asan -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DVELADNS_USE_VCPKG=OFF \
+  -DVELADNS_ENABLE_TESTS=ON \
+  -DVELADNS_ENABLE_SANITIZERS=ON
+cmake --build build-asan -j"$(nproc)"
+ctest --test-dir build-asan --output-on-failure
+```
+
+纯 `FROM scratch` 镜像与集成测试：
+
+```sh
 docker build -t veladns:test .
 sh tests/integration.sh veladns:test
 ```

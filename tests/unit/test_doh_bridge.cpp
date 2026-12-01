@@ -279,3 +279,114 @@ VELADNS_TEST(curl_multi_asio_real_http_post_doh_and_cancel) {
     ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
     ASSERT_EQ(info.ipv4_answers_[0], ((93u << 24) | (184u << 16) | (216u << 8) | 34u));
 }
+
+VELADNS_TEST(doh_upstream_inline_half_open_recovers_without_servfail) {
+    asio::io_context srv_io(1);
+    asio::ip::tcp::acceptor acc(srv_io, asio::ip::tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0));
+    const std::uint16_t port = acc.local_endpoint().port();
+    std::atomic<bool> stop_srv{false};
+
+    auto serve_fn = [&]() -> asio::awaitable<void> {
+        while (!stop_srv.load()) {
+            std::error_code ec;
+            auto sock = co_await acc.async_accept(asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                break;
+            }
+            asio::co_spawn(
+                srv_io,
+                [sock = std::move(sock)]() mutable -> asio::awaitable<void> {
+                std::string buf;
+                std::array<char, 1024> tmp{};
+                std::error_code rec;
+                while (buf.find("\r\n\r\n") == std::string::npos) {
+                    const std::size_t n = co_await sock.async_read_some(asio::buffer(tmp), asio::redirect_error(asio::use_awaitable, rec));
+                    if (rec || n == 0) {
+                        co_return;
+                    }
+                    buf.append(tmp.data(), n);
+                }
+                const std::size_t header_end = buf.find("\r\n\r\n") + 4;
+                std::size_t content_len = 0;
+                if (auto cl = buf.find("Content-Length:"); cl != std::string::npos) {
+                    content_len = std::stoul(buf.substr(cl + 15));
+                }
+                while (buf.size() < header_end + content_len) {
+                    const std::size_t n = co_await sock.async_read_some(asio::buffer(tmp), asio::redirect_error(asio::use_awaitable, rec));
+                    if (rec || n == 0) {
+                        co_return;
+                    }
+                    buf.append(tmp.data(), n);
+                }
+                const std::vector<std::uint8_t> req_body(buf.begin() + static_cast<std::ptrdiff_t>(header_end), buf.begin() + static_cast<std::ptrdiff_t>(header_end + content_len));
+                veladns::parsed_query pq;
+                if (!veladns::parse_query(req_body, pq)) {
+                    co_return;
+                }
+                auto dns_reply = veladns::build_empty_reply(pq, req_body, veladns::dns_rcode_noerror);
+                dns_reply.resize(pq.question_end_);
+                dns_reply[6] = 0;
+                dns_reply[7] = 1;
+                dns_reply[10] = 0;
+                dns_reply[11] = 0;
+                dns_reply.insert(dns_reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 1, 2, 3, 4});
+
+                const std::string hdr =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/dns-message\r\n"
+                    "Content-Length: " +
+                    std::to_string(dns_reply.size()) +
+                    "\r\n"
+                    "Connection: close\r\n\r\n";
+                std::vector<std::uint8_t> resp(hdr.begin(), hdr.end());
+                resp.insert(resp.end(), dns_reply.begin(), dns_reply.end());
+                co_await asio::async_write(sock, asio::buffer(resp), asio::redirect_error(asio::use_awaitable, rec));
+                co_return;
+            },
+                asio::detached);
+        }
+        co_return;
+    };
+    asio::co_spawn(srv_io, serve_fn(), asio::detached);
+    std::thread srv_thread([&]() {
+        srv_io.run();
+    });
+
+    asio::io_context client_io(1);
+    veladns::curl_multi_asio curl(client_io);
+    veladns::logger log(veladns::log_level::error);
+    veladns::doh_upstream_counters counters;
+
+    veladns::doh_upstream::spec spec;
+    spec.id_ = veladns::doh_upstream_id::qihoo360_direct;
+    spec.url_ = "http://127.0.0.1:" + std::to_string(port) + "/dns-query";
+    spec.server_name_ = "";
+    spec.via_auto_forward_ = false;
+    spec.static_dial_ips_ = {"127.0.0.1"};
+
+    veladns::doh_upstream upstream(std::move(spec), client_io, curl, nullptr, &counters, log);
+    // Simulate a startup failure whose backoff window has already elapsed.
+    upstream.fail_startup(veladns::doh_upstream::clock_type::now() - std::chrono::seconds(5));
+    ASSERT_TRUE(upstream.is_in_backoff());
+
+    const auto query = veladns::build_query_packet(0x1234, "example.com.", veladns::dns_type_a, veladns::dns_class_in, false, false, 512);
+    const auto res = run_coro(client_io, [&]() {
+        return upstream.async_exchange(query, true);
+    });
+
+    curl.stop();
+    stop_srv.store(true);
+    asio::post(srv_io, [&]() {
+        std::error_code ec;
+        acc.close(ec);
+    });
+    srv_thread.join();
+
+    ASSERT_TRUE(res.ok_);
+    ASSERT_TRUE(!upstream.is_in_backoff());
+    veladns::response_info info;
+    ASSERT_TRUE(veladns::inspect_response(res.response_, veladns::dns_type_a, info));
+    ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+    ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+    ASSERT_EQ(info.ipv4_answers_[0], ((1u << 24) | (2u << 16) | (3u << 8) | 4u));
+}

@@ -120,10 +120,35 @@ Changes are hot-reloaded in place after a 200 ms debounce without restarting the
 
 ## Build & Test
 
+Static musl build via `mise` (`github:cross-tools/clang-cross`) + `vcpkg`:
+
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVELADNS_ENABLE_TESTS=ON -DVELADNS_ENABLE_SANITIZERS=ON
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+  -DVELADNS_ENABLE_TESTS=ON \
+  -DVCPKG_TARGET_TRIPLET=x64-linux-musl \
+  -DVCPKG_HOST_TRIPLET=x64-linux-musl \
+  -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/cmake/llvm.cmake"
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
+```
+
+System-package sanitizer build:
+
+```sh
+cmake -S . -B build-asan -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DVELADNS_USE_VCPKG=OFF \
+  -DVELADNS_ENABLE_TESTS=ON \
+  -DVELADNS_ENABLE_SANITIZERS=ON
+cmake --build build-asan -j"$(nproc)"
+ctest --test-dir build-asan --output-on-failure
+```
+
+Container image & integration test:
+
+```sh
 docker build -t veladns:test .
 sh tests/integration.sh veladns:test
 ```
