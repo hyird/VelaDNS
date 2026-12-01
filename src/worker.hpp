@@ -1,5 +1,7 @@
 #pragma once
 
+#include <pthread.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -162,7 +164,8 @@ private:
     bool stop_requested_{false};
     bool owner_stopping_{false};
     std::exception_ptr failure_{};
-    std::thread thread_{};
+    pthread_t thread_{};
+    bool thread_joinable_{false};
     std::atomic<std::thread::id> thread_id_{};
 };
 

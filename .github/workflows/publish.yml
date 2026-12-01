@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config \
-            libasio-dev libcurl4-openssl-dev libssl-dev libunbound-dev
+            libasio-dev libcurl4-openssl-dev libunbound-dev
 
       - name: Build and run C++ unit tests (ASan + UBSan)
         run: |

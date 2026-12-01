@@ -15,7 +15,6 @@ find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(LIBUNBOUND REQUIRED IMPORTED_TARGET libunbound)
 pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl)
-pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
 
 find_path(ASIO_INCLUDE_DIR NAMES asio.hpp REQUIRED)
 
@@ -65,8 +64,10 @@ target_link_libraries(veladns_core PUBLIC
     Threads::Threads
     PkgConfig::LIBUNBOUND
     PkgConfig::LIBCURL
-    PkgConfig::OPENSSL
 )
+
+# Ensure default pthread stack size is 2 MiB on musl libc (covers libunbound/libcurl internal threads).
+target_link_options(veladns_core PUBLIC -Wl,-z,stack-size=2097152)
 
 if(VELADNS_ENABLE_SANITIZERS)
     target_compile_options(veladns_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -g)

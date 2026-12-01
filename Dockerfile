@@ -17,7 +17,6 @@ RUN if [ -n "$ALPINE_MIRROR" ]; then \
       cmake \
       curl-dev \
       g++ \
-      openssl-dev \
       pkgconf \
       samurai \
       unbound-dev

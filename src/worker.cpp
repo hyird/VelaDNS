@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "http_admin.hpp"
@@ -90,8 +91,9 @@ dns_worker::dns_worker(
 
 dns_worker::~dns_worker() {
     request_stop();
-    if (thread_.joinable() && !is_current_thread()) {
-        thread_.join();
+    if (thread_joinable_ && !is_current_thread()) {
+        (void)::pthread_join(thread_, nullptr);
+        thread_joinable_ = false;
     }
 }
 
@@ -123,9 +125,32 @@ void dns_worker::start() {
         started_ = true;
     }
     work_guard_ = std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(asio::make_work_guard(io_));
-    thread_ = std::thread([this]() {
-        run_thread();
-    });
+
+    // Explicit 4 MiB stack avoids musl libc's 128 KiB default stack overflowing during
+    // OpenSSL TLS 1.3 handshake + X.509 verification (demand-paged virtual memory).
+    constexpr std::size_t worker_stack_bytes = 4 * 1024 * 1024;
+    pthread_attr_t attr{};
+    int rc = ::pthread_attr_init(&attr);
+    if (rc != 0) {
+        throw std::system_error(rc, std::generic_category(), "pthread_attr_init");
+    }
+    rc = ::pthread_attr_setstacksize(&attr, worker_stack_bytes);
+    if (rc == 0) {
+        rc = ::pthread_create(
+            &thread_,
+            &attr,
+            [](void* raw) -> void* {
+            static_cast<dns_worker*>(raw)->run_thread();
+            return nullptr;
+        },
+            this);
+    }
+    (void)::pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        work_guard_.reset();
+        throw std::system_error(rc, std::generic_category(), "pthread_create");
+    }
+    thread_joinable_ = true;
 }
 
 bool dns_worker::wait_until_ready() {
@@ -193,8 +218,9 @@ void dns_worker::join() {
         throw std::logic_error("cannot join a dns_worker from its own thread");
     }
     request_stop();
-    if (thread_.joinable()) {
-        thread_.join();
+    if (thread_joinable_) {
+        (void)::pthread_join(thread_, nullptr);
+        thread_joinable_ = false;
     }
 }
 
