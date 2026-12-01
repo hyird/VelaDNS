@@ -1,0 +1,53 @@
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++20
+
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+ConstructorInitializerIndentWidth: 4
+NamespaceIndentation: None
+IndentCaseLabels: true
+UseTab: Never
+
+# Keep line length unrestricted; wrapping is driven only by syntax and the
+# remaining clang-format rules.
+ColumnLimit: 0
+AlignAfterOpenBracket: DontAlign
+AlignOperands: DontAlign
+BracedInitializerIndentWidth: 4
+BreakAfterOpenBracketBracedList: true
+BreakBeforeCloseBracketBracedList: true
+BinPackArguments: true
+BinPackParameters: true
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: Empty
+AllowShortEnumsOnASingleLine: true
+LambdaBodyIndentation: OuterScope
+InsertBraces: true
+BreakBeforeBraces: Attach
+BreakConstructorInitializers: AfterColon
+BreakTemplateDeclarations: Yes
+PackConstructorInitializers: Never
+ReflowComments: false
+
+DerivePointerAlignment: false
+PointerAlignment: Left
+
+IncludeBlocks: Regroup
+SortIncludes: CaseSensitive
+IncludeCategories:
+  - Regex: '^<(asio|curl|openssl|unbound)(/|\.hpp>|\.h>)'
+    Priority: 3
+    SortPriority: 3
+  - Regex: '^<.+\.h>'
+    Priority: 1
+    SortPriority: 1
+  - Regex: '^<'
+    Priority: 2
+    SortPriority: 2
+  - Regex: '.*'
+    Priority: 4
+    SortPriority: 4
+FixNamespaceComments: true
+SpacesBeforeTrailingComments: 2

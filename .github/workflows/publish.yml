@@ -26,16 +26,24 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Run Go checks
+      - name: Install C++20 build and test dependencies
         run: |
-          go test ./...
-          go vet ./...
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ ninja-build pkg-config \
+            libasio-dev libcurl4-openssl-dev libssl-dev libunbound-dev
+
+      - name: Build and run C++ unit tests (ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DVELADNS_ENABLE_TESTS=ON \
+            -DVELADNS_ENABLE_SANITIZERS=ON \
+            -DVELADNS_WARNINGS_AS_ERROR=ON \
+            -DVELADNS_VERSION=6.0.0-test
+          cmake --build build-asan -j"$(nproc)"
+          ctest --test-dir build-asan --output-on-failure
+          ./build-asan/veladns version | grep -Fx '6.0.0-test'
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -63,7 +71,7 @@ jobs:
   architecture-smoke:
     name: smoke (${{ matrix.platform }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
@@ -94,16 +102,12 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.tag }}
           cache-to: type=gha,mode=max,scope=${{ matrix.tag }}
 
-      - name: Execute MosDNS under QEMU
+      - name: Execute VelaDNS under QEMU
         run: |
           docker run --rm \
             --platform "${{ matrix.platform }}" \
-            --entrypoint /usr/local/bin/mosdns \
-            "veladns:${{ matrix.tag }}" version | grep '^v5\.3\.4-veladns$'
-          docker run --rm \
-            --platform "${{ matrix.platform }}" \
             --entrypoint /usr/local/bin/veladns \
-            "veladns:${{ matrix.tag }}" version | grep '^v5\.3\.4-veladns$'
+            "veladns:${{ matrix.tag }}" version | grep -Fx '6.0.0'
 
   publish:
     needs:

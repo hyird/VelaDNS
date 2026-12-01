@@ -2,52 +2,42 @@
 
 English | [简体中文](README.zh-CN.md)
 
-VelaDNS is a fail-closed split DNS container for RouterOS, Mihomo, and
-ordinary Docker hosts. It combines:
+VelaDNS is a single-process, C++20 Share-Nothing fail-closed split DNS server for RouterOS, Mihomo, and Linux container hosts.
 
-- MosDNS 5.3.4 for request routing, caches, metrics, and DNS listeners.
-- Two Unbound 1.25.2 instances: a local recursive CN classifier and a
-  DNSSEC-validating encrypted resolver.
-- An in-process DoH bridge with provider fallback and backoff.
-- Optional Mihomo DNS integration for fake-IP.
-- Independent child-process supervision and functional health checks.
+## Architecture
 
-IPv6 answers are disabled. Runtime policy is controlled by two environment
-variables and two persistent domain lists. There is no Redis, and bundled rule
-sources are not downloaded or refreshed at runtime.
+- **Homogeneous Share-Nothing Workers**: Every worker thread owns one single-owner standalone Asio `io_context` (`ASIO_CONCURRENCY_HINT_UNSAFE_IO`) and binds `:53` (UDP/TCP), `:5304` (UDP/TCP), and `:5308` (HTTP) via `SO_REUSEPORT`. There are no special workers.
+- **In-Process `libunbound` + Asio Coroutines**: Each worker embeds private validating (`validator iterator`) and recursive (`iterator`) `libunbound` contexts bridged via `ub_fd()` and `ub_resolve_async()`.
+- **Tiered Staggered-Hedging HTTP/2 DoH Bridge**: Each worker runs a private loopback DoH bridge backed by `libcurl` `curl_multi` (HTTP/2 multiplexing) with strict trust tiers, staggered intra-tier hedging, exponential backoff, and non-blocking async half-open recovery probes.
+- **Lock-Free Rule Hot Reload**: The coordinator thread watches `/data/direct.txt` and `/data/proxy.txt` via Linux `inotify` (200 ms debounce), sanitizes and compiles immutable `domain_matcher` snapshots off worker threads, and publishes them atomically to every worker's cache-line-aligned mailbox.
+- **Zero Runtime Disk Writes**: DNSSEC trust anchors are read from `/usr/share/dnssec-root/trusted-key.key` in memory; only user-edited `/data/{direct,proxy}.txt` are touched when sanitized.
 
-## Request flow
-
-```text
-Client -> :53
-  -> rule fast path
-  -> otherwise :5305 recursive classification
-       -> CN address: return it
-       -> non-CN: discard it -> :5306 validation -> :5307 DoH
-                                      -> optional Mihomo fake-IP
-
-Mihomo real-DNS lookup -> :5304 -> :5306 -> :5307 -> DoH/443
+```mermaid
+flowchart LR
+    client["Client (:53 UDP/TCP)"] --> worker["Homogeneous Share-Nothing Worker (SO_REUSEPORT)"]
+    mihomo_real["Mihomo Real DNS (:5304 UDP/TCP)"] --> worker
+    prom["Metrics / Health (:5308 HTTP)"] --> worker
+    worker --> rules["Zero-Alloc Rule Snapshot (direct / proxy)"]
+    worker --> rec["Private libunbound (recursive CN classifier)"]
+    worker --> sec["Private libunbound (DNSSEC validator) + LRU Cache"]
+    sec --> doh["Private Loopback DoH Bridge (libcurl HTTP/2)"]
+    worker --> af["Optional Mihomo TCP Forwarder + Circuit Breaker"]
 ```
 
-Requests are evaluated in this order:
+## Request Flow
 
-1. Reject AAAA and private names.
-2. Apply the direct mapping.
-3. Apply the proxy mapping.
-4. Classify unknown names from their recursive A response using `cncidr.txt`.
+Requests on `:53` are evaluated strictly in order:
 
-| Decision | Result |
-| --- | --- |
-| Direct | Encrypted, DNSSEC-validated real address |
-| Proxy | Mihomo only, with fake-IP for A queries; `SERVFAIL` on failure or when Mihomo is disabled, without fallback |
-| Unknown name | Recursive CN answer, or a discarded and re-resolved encrypted non-CN answer |
-| AAAA | Empty successful response |
-| Private name | `NXDOMAIN` |
+1. Reject `AAAA` and `HTTPS` (`NOERROR` empty), `ANY` (`REFUSED`), and private domains (`NXDOMAIN`).
+2. Match `direct.txt` -> encrypted, DNSSEC-validated real answer.
+3. Match `proxy.txt` (user + bundled) -> Mihomo TCP forwarder only (`SERVFAIL` when unavailable or disabled; never falls back to real IP).
+4. Unknown domain -> non-`A` queries go directly to the encrypted DNSSEC resolver; `A` queries classify via recursive `libunbound` against `cncidr.txt`:
+   - Mainland CN IP -> return directly.
+   - Non-CN -> discard plaintext reply, re-resolve via encrypted DNSSEC validator; if valid `A` and `AUTO_FORWARD` is enabled, query Mihomo (on failure reuse validated real reply clamped to 5 s TTL).
 
-Fake-IP is never cached by VelaDNS. DNSSEC failures remain `SERVFAIL`;
-`NXDOMAIN` and NODATA are not converted to fake-IP.
+Fake-IP is never cached. DNSSEC bogus failures always return `SERVFAIL` (`ANCOUNT=0`). `NXDOMAIN` and NODATA are never converted to fake-IP.
 
-## Quick start
+## Quick Start
 
 Secure real-IP mode:
 
@@ -76,133 +66,48 @@ docker run -d \
   ghcr.io/hyird/veladns:latest
 ```
 
-Port `53` is the client-facing split DNS listener. Port `5304` always returns
-an encrypted real address and is safe to use as Mihomo's real-DNS upstream.
-Port `5308` should be restricted to trusted monitoring hosts.
-
-The repository also provides [docker-compose.yml](docker-compose.yml) and a
-reviewable [RouterOS template](routeros/install.rsc).
+See also [docker-compose.yml](docker-compose.yml) and [routeros/install.rsc](routeros/install.rsc).
 
 ## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `AUTO_FORWARD` | `no` | `no` or Mihomo TCP DNS `host[:port]` (default port `53`) |
 | `LOG_LEVEL` | `warn` | `debug`, `info`, `warn`, or `error` |
-| `AUTO_FORWARD` | `no` | `no` or Mihomo DNS `host[:port]`; the port defaults to `53` |
+| `VELADNS_WORKERS` | `clamp(cpus, 1, 4)` | Number of homogeneous Share-Nothing workers (`1`–`32`) |
 
-`AUTO_FORWARD` accepts a hostname or IPv4 endpoint; IPv6 literals are not
-supported. VelaDNS uses TCP for this DNS hop.
+### DoH Trust Tiers
 
-When Mihomo is enabled:
+| Tier | Upstreams | Budget | Stagger |
+| --- | --- | --- | --- |
+| Tier 1 (when `AUTO_FORWARD` enabled) | `nextdns-via-auto-forward`, `quad9-via-auto-forward`, `cloudflare-via-auto-forward` | 2.5 s | 500 ms |
+| Tier 2 (direct fallback) | `cloudflare`, `360` | Remaining of 5 s | 150 ms |
 
-- `proxy.txt`-mapped queries go directly to Mihomo, with fake-IP for A queries;
-- `direct.txt`-mapped queries always use the encrypted, DNSSEC-validating real resolver;
-- unknown names reach Mihomo only after their real response proves non-CN;
-- a validated unknown-name response is reused for fallback with a five-second
-  TTL;
-- `proxy.txt`-mapped names never fall back to real resolution; an unavailable,
-  open-circuit, or disabled Mihomo results in `SERVFAIL`;
-- five consecutive failures open the circuit; each query has two 800 ms
-  attempts, and jittered retry delay is capped at 30 seconds;
-- a half-open probe restores forwarding automatically.
+## Ports & Observability
 
-The encrypted path is `Unbound -> 127.0.0.1:5307 -> DoH/443`. Unbound performs
-DNSSEC validation locally. With Mihomo enabled, the DoH bridge prefers NextDNS
-and Quad9 through Mihomo, then falls back to direct Cloudflare and 360. Provider
-hostname bootstrap uses TCP to Mihomo. A DoH provider enters backoff after two
-consecutive failures, with a maximum delay of five minutes.
-
-Logs go only to standard output/error. Expected downstream TCP disconnects are
-counted separately and do not produce warning noise or increment DNS
-`err_total`. At `warn`, Unbound emits only errors, recoverable DoH startup
-probes remain available through provider metrics, and internal deadline
-warnings are suppressed only after the same query was reported at the request
-boundary.
-Component exits, circuit changes, exhausted DNS providers, and client-visible
-request failures remain actionable warnings.
-
-## Ports
-
-The non-standard ports are consecutive and ordered by request hierarchy:
-
-| Port | Binding | Role |
+| Port | Protocol | Role |
 | --- | --- | --- |
-| `53` | `0.0.0.0`, UDP/TCP | Client-facing split DNS |
-| `5304` | `0.0.0.0`, UDP/TCP | Encrypted real-IP listener for Mihomo |
-| `5305` | `127.0.0.1` | Recursive CN classifier |
-| `5306` | `127.0.0.1` | DNSSEC-validating Unbound |
-| `5307` | `127.0.0.1` | In-process DoH bridge |
-| `5308` | `0.0.0.0`, HTTP | Health, metrics, and profiling |
+| `53` | UDP/TCP | Client-facing split DNS |
+| `5304` | UDP/TCP | Encrypted DNSSEC real-IP listener for Mihomo |
+| `5308` | HTTP | `/metrics`, `/livez`, `/readyz`, `/dependencies` (restrict to trusted hosts) |
 
-The image declares ports `53`, `5304`, and `5308`. Ports `5305`-`5307` remain
-inside the container. The examples bind `5308` to host loopback.
+Manual functional health check:
 
-## Health
-
-The Go entrypoint supervises MosDNS and both Unbound processes independently.
-A failed child restarts with a jittered delay capped at 30 seconds.
-
-| Endpoint | Meaning |
-| --- | --- |
-| `/plugins/veladns/livez` | Supervisor state is fresh and MosDNS is running |
-| `/plugins/veladns/readyz` | Adds the DoH bridge and resolver dependency state |
-| `/plugins/veladns/healthz` | Compatibility alias for `readyz` |
-| `/plugins/veladns/dependencies` | JSON snapshot of components and DoH providers |
-
-A failed validating or recursive Unbound reports `degraded`; a stale supervisor,
-stopped MosDNS, or unavailable DoH bridge reports unhealthy. The image does not
-define a Docker health check by default. To check manually, run
-`docker exec <container> /usr/local/bin/veladns-healthcheck`; it calls `readyz`
-and then performs a real A query through `127.0.0.1:5304`.
-
-## Metrics
-
-Prometheus metrics are available at:
-
-```text
-http://127.0.0.1:5308/metrics
+```sh
+docker exec veladns /usr/local/bin/veladns healthcheck
 ```
 
-Key metric families:
+Prometheus metric families exported at `http://127.0.0.1:5308/metrics`:
 
-| Family | Purpose |
-| --- | --- |
-| `mosdns_metrics_collector_*` | Main/secure query totals, real errors, client cancellations, concurrency, and latency |
-| `mosdns_veladns_decisions_total` | Ordered routing and classification decisions |
-| `mosdns_veladns_doh_upstream_*` | Per-provider requests, successes, failures, duration, backoff, and timestamps |
-| `mosdns_veladns_component_*` | Supervised process state, restarts, and restart backoff |
-| `mosdns_veladns_circuit_*` | Mihomo circuit state, failures, bypasses, and retry delay |
-| `mosdns_veladns_client_cancel_events_total` | Expected TCP entry/write cancellations suppressed from warning logs |
+- `veladns_queries_total`, `veladns_query_errors_total`, `veladns_query_canceled_total`, `veladns_queries_in_flight`, `veladns_query_duration_milliseconds_*`
+- `veladns_decisions_total`
+- `veladns_circuit_*`
+- `veladns_component_up`, `veladns_workers_total`
+- `veladns_doh_upstream_*`
 
-MosDNS also exports Go/process, cache, and tagged forward-upstream metrics.
-Profiling handlers are available under `/debug/pprof` on the same listener.
-Never expose port `5308` to an untrusted network.
+## Custom Rules
 
-## Custom rules
-
-VelaDNS exposes two domain mappings:
-
-| Mapping | User-maintained file | Built-in base | Result |
-| --- | --- | --- | --- |
-| Direct | `direct.txt` | None | Encrypted, DNSSEC-validated real address, bypassing fake-IP |
-| Proxy | `proxy.txt` | Pinned proxy rules | Mihomo only; `SERVFAIL` when unavailable, without real-address fallback |
-
-Both user and bundled proxy rules follow this policy. Explicit `direct.txt`
-rules take precedence when a name matches both mappings. Non-A questions also
-go only to Mihomo; AAAA still receives an empty successful response globally.
-Port `5304` always provides real resolution for Mihomo and should not be used
-as a client fallback DNS server.
-
-These two `/data` files contain domain rules only; IP addresses and CIDRs do
-not belong in them. `real-ip.txt`, `overseas.txt`, and `domestic.txt` are not
-migrated automatically; merge any rules you need into `direct.txt` or
-`proxy.txt` before upgrading.
-
-The bundled proxy rules and `cncidr.txt` are version-pinned internal data, not
-operator-maintained lists. `cncidr.txt` is an IP range database used only to
-classify unknown responses.
-
-Rules use MosDNS domain syntax:
+`/data/direct.txt` and `/data/proxy.txt` support:
 
 ```text
 domain:example.com
@@ -211,71 +116,16 @@ keyword:example
 regexp:^api[0-9]+\.example\.com$
 ```
 
-MosDNS continuously watches `direct.txt` and `proxy.txt`. Saved changes are
-hot-reloaded after a roughly 200 ms debounce without restarting the container
-or DNS listeners. An empty file clears its rules; comments, blank lines, and
-invalid rules are removed. If an edit contains only invalid rules, the file is
-restored to its previous valid content so active policy is not lost. The
-writable DNSSEC trust anchor is stored under `/run/veladns/unbound`, not in
-`/data`.
+Changes are hot-reloaded in place after a 200 ms debounce without restarting the process. Comments and invalid lines are sanitized; if an edit contains only invalid rules, the previous valid content is restored automatically.
 
-## RouterOS and Mihomo
-
-The supplied RouterOS template assumes:
-
-- VelaDNS: `172.16.0.100`
-- Mihomo: `172.16.0.101`
-- container bridge: `172.16.0.0/16`
-
-Review interface names, paths, addresses, and firewall placement before
-importing [routeros/install.rsc](routeros/install.rsc).
-
-Mihomo should use VelaDNS port `5304` for real-address queries:
-
-```yaml
-dns:
-  enable: true
-  listen: :53
-  enhanced-mode: fake-ip
-  nameserver:
-    - 172.16.0.100:5304
-  proxy-server-nameserver:
-    - https://doh.pub/dns-query
-    - 114.114.114.114
-```
-
-Keep `proxy-server-nameserver` independent from VelaDNS so Mihomo can resolve
-proxy node hostnames during bootstrap. Add subscription and control-plane names
-to both `direct.txt` and Mihomo's `fake-ip-filter`.
-
-## Validation and publishing
-
-Run the integration suite with:
+## Build & Test
 
 ```sh
-go test ./...
-go vet ./...
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVELADNS_ENABLE_TESTS=ON -DVELADNS_ENABLE_SANITIZERS=ON
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
 docker build -t veladns:test .
 sh tests/integration.sh veladns:test
 ```
 
-The suite covers secure-only and Mihomo modes, UDP/TCP listeners, CN/non-CN
-classification, direct fake-IP fast paths, DNSSEC/NXDOMAIN/NODATA behavior,
-health, metrics, failover, circuit recovery, child restart, and environment
-validation.
-
-GitHub Actions tests `linux/amd64`, smoke-tests `linux/arm64` and
-`linux/arm/v7`, and publishes a multi-architecture GHCR image with SBOM and
-provenance after successful non-PR runs. Rule archives and the Go module graph
-are checksum/version pinned. Release binaries are stripped and compressed with
-UPX `--best --lzma`; the prepared Alpine filesystem is copied into a scratch
-stage so each platform manifest contains exactly one filesystem layer. CI
-checks that layer count and executes the compressed binaries on every published
-architecture.
-
-The CI jobs keep independent BuildKit caches for AMD64, ARM64, and ARMv7.
-The publish job consumes all three tested caches instead of recompiling each
-platform, while Go tests and vet run once before the integration image build.
-
-Third-party components and data licenses are listed in
-[THIRD_PARTY.md](THIRD_PARTY.md).
+Third-party libraries and rule licenses are documented in [THIRD_PARTY.md](THIRD_PARTY.md).

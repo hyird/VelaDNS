@@ -1,0 +1,509 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <asio.hpp>
+
+#include "cidr_set.hpp"
+#include "config.hpp"
+#include "dns_wire.hpp"
+#include "domain_rules.hpp"
+#include "logger.hpp"
+#include "metrics.hpp"
+#include "rule_publisher.hpp"
+#include "test_harness.hpp"
+#include "worker.hpp"
+
+namespace {
+
+std::uint16_t pick_free_port() {
+    asio::io_context io(1);
+    asio::ip::tcp::acceptor acc(io, asio::ip::tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0));
+    const std::uint16_t port = acc.local_endpoint().port();
+    std::error_code ec;
+    acc.close(ec);
+    return port;
+}
+
+std::vector<std::uint8_t> udp_exchange(std::uint16_t port, const std::vector<std::uint8_t>& query) {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_TRUE(fd >= 0);
+    struct timeval tv{3, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    const ssize_t sent = ::sendto(fd, query.data(), query.size(), 0, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    ASSERT_EQ(sent, static_cast<ssize_t>(query.size()));
+
+    std::vector<std::uint8_t> reply(2048);
+    const ssize_t n = ::recvfrom(fd, reply.data(), reply.size(), 0, nullptr, nullptr);
+    ::close(fd);
+    ASSERT_TRUE(n >= 12);
+    reply.resize(static_cast<std::size_t>(n));
+    return reply;
+}
+
+std::vector<std::uint8_t> tcp_dns_exchange(std::uint16_t port, const std::vector<std::uint8_t>& query) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(fd >= 0);
+    struct timeval tv{3, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+
+    std::vector<std::uint8_t> framed;
+    framed.push_back(static_cast<std::uint8_t>((query.size() >> 8) & 0xFFu));
+    framed.push_back(static_cast<std::uint8_t>(query.size() & 0xFFu));
+    framed.insert(framed.end(), query.begin(), query.end());
+    ASSERT_EQ(::send(fd, framed.data(), framed.size(), 0), static_cast<ssize_t>(framed.size()));
+
+    std::array<std::uint8_t, 2> len_buf{};
+    ASSERT_EQ(::recv(fd, len_buf.data(), 2, MSG_WAITALL), 2);
+    const std::uint16_t rlen = static_cast<std::uint16_t>((static_cast<std::uint16_t>(len_buf[0]) << 8) | len_buf[1]);
+    std::vector<std::uint8_t> reply(rlen);
+    ASSERT_EQ(::recv(fd, reply.data(), rlen, MSG_WAITALL), static_cast<ssize_t>(rlen));
+    ::close(fd);
+    return reply;
+}
+
+std::string http_get(std::uint16_t port, const std::string& path) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(fd >= 0);
+    struct timeval tv{3, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+
+    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    ASSERT_EQ(::send(fd, req.data(), req.size(), 0), static_cast<ssize_t>(req.size()));
+
+    std::string resp;
+    char buf[1024];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+// Minimal mock Mihomo TCP DNS server answering 198.18.0.42 for any A query.
+class mock_mihomo_tcp final {
+public:
+    mock_mihomo_tcp() :
+        io_(1),
+        acc_(io_, asio::ip::tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0)),
+        port_(acc_.local_endpoint().port()) {
+        asio::co_spawn(io_, accept_loop(), asio::detached);
+        thread_ = std::thread([this]() {
+            io_.run();
+        });
+    }
+
+    ~mock_mihomo_tcp() {
+        stop();
+    }
+
+    [[nodiscard]] std::uint16_t port() const noexcept {
+        return port_;
+    }
+
+    void stop() {
+        if (stopped_.exchange(true)) {
+            return;
+        }
+        asio::post(io_, [this]() {
+            std::error_code ec;
+            acc_.close(ec);
+        });
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    asio::awaitable<void> accept_loop() {
+        while (!stopped_) {
+            std::error_code ec;
+            auto sock = co_await acc_.async_accept(asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                break;
+            }
+            asio::co_spawn(io_, serve_client(std::move(sock)), asio::detached);
+        }
+        co_return;
+    }
+
+    asio::awaitable<void> serve_client(asio::ip::tcp::socket sock) {
+        std::error_code ec;
+        std::array<std::uint8_t, 2> lbuf{};
+        co_await asio::async_read(sock, asio::buffer(lbuf), asio::redirect_error(asio::use_awaitable, ec));
+        if (ec) {
+            co_return;
+        }
+        const std::uint16_t len = static_cast<std::uint16_t>((static_cast<std::uint16_t>(lbuf[0]) << 8) | lbuf[1]);
+        std::vector<std::uint8_t> req(len);
+        co_await asio::async_read(sock, asio::buffer(req), asio::redirect_error(asio::use_awaitable, ec));
+        if (ec) {
+            co_return;
+        }
+        veladns::parsed_query pq;
+        if (!veladns::parse_query(req, pq)) {
+            co_return;
+        }
+        std::vector<std::uint8_t> reply = veladns::build_empty_reply(pq, req, veladns::dns_rcode_noerror);
+        // Strip EDNS OPT if present and append single A record 198.18.0.42 (TTL 1).
+        reply.resize(pq.question_end_);
+        reply[6] = 0;
+        reply[7] = 1;  // ANCOUNT=1
+        reply[10] = 0;
+        reply[11] = 0;  // ARCOUNT=0
+        reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 198, 18, 0, 42});
+
+        std::vector<std::uint8_t> framed;
+        framed.push_back(static_cast<std::uint8_t>((reply.size() >> 8) & 0xFFu));
+        framed.push_back(static_cast<std::uint8_t>(reply.size() & 0xFFu));
+        framed.insert(framed.end(), reply.begin(), reply.end());
+        co_await asio::async_write(sock, asio::buffer(framed), asio::redirect_error(asio::use_awaitable, ec));
+        co_return;
+    }
+
+    asio::io_context io_;
+    asio::ip::tcp::acceptor acc_;
+    std::uint16_t port_{0};
+    std::atomic<bool> stopped_{false};
+    std::thread thread_{};
+};
+
+}  // namespace
+
+VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) {
+    mock_mihomo_tcp mock_mihomo;
+
+    veladns::config cfg;
+    cfg.listen_addr_ = "127.0.0.1";
+    cfg.main_port_ = pick_free_port();
+    cfg.secure_port_ = pick_free_port();
+    cfg.metrics_port_ = pick_free_port();
+    cfg.workers_ = 2;
+    cfg.auto_enabled_ = true;
+    cfg.auto_host_ = "127.0.0.1";
+    cfg.auto_port_ = mock_mihomo.port();
+    cfg.level_ = veladns::log_level::error;
+
+    auto cn_cidrs = std::make_shared<veladns::cidr_set>();
+    std::string err;
+    ASSERT_TRUE(cn_cidrs->load_text("223.5.5.0/24\n", err));
+    auto priv_domains = veladns::build_private_domains_matcher();
+
+    auto init_proxy = std::make_shared<veladns::domain_matcher>();
+    ASSERT_TRUE(init_proxy->add_rule("full:fakeip-first.test", err));
+    auto init_rules = std::make_shared<veladns::rule_snapshot>();
+    init_rules->direct_domains_ = std::make_shared<veladns::domain_matcher>();
+    init_rules->proxy_domains_ = init_proxy;
+
+    veladns::logger log(veladns::log_level::error);
+    veladns::metrics_registry metrics(2, true);
+    asio::io_context coord_io(1);
+    veladns::rule_publisher pub(coord_io, "direct.txt", "proxy.txt", {}, 2, log);
+
+    std::vector<std::unique_ptr<veladns::dns_worker>> workers;
+    veladns::worker_group group;
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto w = std::make_unique<veladns::dns_worker>(
+            cfg, cn_cidrs, priv_domains, init_rules, pub.mailbox(i), metrics.worker(i), metrics, log, false);
+        group.add(*w);
+        workers.push_back(std::move(w));
+    }
+
+    ASSERT_TRUE(group.start());
+    ASSERT_TRUE(group.serve());
+
+    // 1. Admin HTTP served by homogeneous workers on :metrics_port_.
+    const std::string ready = http_get(cfg.metrics_port_, "/readyz");
+    ASSERT_TRUE(ready.find("HTTP/1.1 200 OK\r\n") == 0);
+    ASSERT_TRUE(ready.find("\r\n\r\nok\n") != std::string::npos);
+
+    // 2. Rejected AAAA, HTTPS, ANY, private domains on :main_port_ (UDP + TCP).
+    {
+        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(1, "example.com", veladns::dns_type_aaaa));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_aaaa, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
+    }
+    {
+        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(2, "example.com", veladns::dns_type_https));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_https, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
+    }
+    {
+        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(3, "example.com", veladns::dns_type_any));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_any, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_refused);
+    }
+    {
+        auto rep = tcp_dns_exchange(cfg.main_port_, veladns::build_query_packet(4, "router.lan", veladns::dns_type_a));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_nxdomain);
+    }
+    {
+        auto rep = udp_exchange(cfg.secure_port_, veladns::build_query_packet(5, "example.com", veladns::dns_type_aaaa));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_aaaa, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
+    }
+
+    // 3. Proxy domain routes directly to mock Mihomo (198.18.0.42).
+    {
+        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(6, "fakeip-first.test", veladns::dns_type_a));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+        ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
+    }
+
+    // 4. Lock-free rule_mailbox hot-reload across ALL homogeneous workers.
+    auto next_proxy = std::make_shared<veladns::domain_matcher>();
+    ASSERT_TRUE(next_proxy->add_rule("full:fakeip-first.test", err));
+    ASSERT_TRUE(next_proxy->add_rule("full:hot-reload.test", err));
+    auto next_rules = std::make_shared<veladns::rule_snapshot>();
+    next_rules->direct_domains_ = init_rules->direct_domains_;
+    next_rules->proxy_domains_ = next_proxy;
+    pub.publish(next_rules);
+
+    for (int i = 0; i < 6; ++i) {
+        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(static_cast<std::uint16_t>(10 + i), "hot-reload.test", veladns::dns_type_a));
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+        ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
+    }
+
+    // 5. Prometheus metrics reflect queries across homogeneous workers.
+    const std::string prom = http_get(cfg.metrics_port_, "/metrics");
+    ASSERT_TRUE(prom.find("HTTP/1.1 200 OK\r\n") == 0);
+    ASSERT_TRUE(prom.find("veladns_workers_total 2\n") != std::string::npos);
+    ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"proxy\"} 7\n") != std::string::npos);
+
+    // 6. Keep an idle TCP client open to verify direct-disconnect shutdown completes immediately.
+    const int idle_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(idle_fd >= 0);
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg.main_port_);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(idle_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    group.request_stop();
+    group.join();
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stop_begin).count();
+    ::close(idle_fd);
+    ASSERT_TRUE(stop_ms < 2000);
+}
+
+VELADNS_TEST(homogeneous_workers_proxy_fail_closed_without_auto_forward) {
+    veladns::config cfg;
+    cfg.listen_addr_ = "127.0.0.1";
+    cfg.main_port_ = pick_free_port();
+    cfg.secure_port_ = pick_free_port();
+    cfg.metrics_port_ = pick_free_port();
+    cfg.workers_ = 2;
+    cfg.auto_enabled_ = false;
+    cfg.level_ = veladns::log_level::error;
+
+    auto cn_cidrs = std::make_shared<veladns::cidr_set>();
+    auto priv_domains = veladns::build_private_domains_matcher();
+    auto init_proxy = std::make_shared<veladns::domain_matcher>();
+    std::string err;
+    ASSERT_TRUE(init_proxy->add_rule("full:blocked-proxy.test", err));
+    auto init_rules = std::make_shared<veladns::rule_snapshot>();
+    init_rules->direct_domains_ = std::make_shared<veladns::domain_matcher>();
+    init_rules->proxy_domains_ = init_proxy;
+
+    veladns::logger log(veladns::log_level::error);
+    veladns::metrics_registry metrics(2, false);
+    asio::io_context coord_io(1);
+    veladns::rule_publisher pub(coord_io, "direct.txt", "proxy.txt", {}, 2, log);
+
+    std::vector<std::unique_ptr<veladns::dns_worker>> workers;
+    veladns::worker_group group;
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto w = std::make_unique<veladns::dns_worker>(
+            cfg, cn_cidrs, priv_domains, init_rules, pub.mailbox(i), metrics.worker(i), metrics, log, false);
+        group.add(*w);
+        workers.push_back(std::move(w));
+    }
+
+    ASSERT_TRUE(group.start());
+    ASSERT_TRUE(group.serve());
+
+    auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(77, "blocked-proxy.test", veladns::dns_type_a));
+    veladns::response_info info;
+    ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
+    ASSERT_EQ(info.rcode_, veladns::dns_rcode_servfail);
+    ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
+
+    const std::string prom = http_get(cfg.metrics_port_, "/metrics");
+    ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"proxy_unavailable\"} 1\n") != std::string::npos);
+
+    group.request_stop();
+    group.join();
+}
+
+VELADNS_TEST(worker_group_startup_failure_cleans_up) {
+    veladns::config cfg;
+    cfg.listen_addr_ = "not-an-ip-address";
+    cfg.main_port_ = pick_free_port();
+    cfg.secure_port_ = pick_free_port();
+    cfg.metrics_port_ = pick_free_port();
+    cfg.workers_ = 2;
+    cfg.level_ = veladns::log_level::error;
+
+    auto cn_cidrs = std::make_shared<veladns::cidr_set>();
+    auto priv_domains = veladns::build_private_domains_matcher();
+    auto init_rules = std::make_shared<veladns::rule_snapshot>();
+    veladns::logger log(veladns::log_level::error);
+    veladns::metrics_registry metrics(2, false);
+    asio::io_context coord_io(1);
+    veladns::rule_publisher pub(coord_io, "direct.txt", "proxy.txt", {}, 2, log);
+
+    std::vector<std::unique_ptr<veladns::dns_worker>> workers;
+    veladns::worker_group group;
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto w = std::make_unique<veladns::dns_worker>(
+            cfg, cn_cidrs, priv_domains, init_rules, pub.mailbox(i), metrics.worker(i), metrics, log, false);
+        group.add(*w);
+        workers.push_back(std::move(w));
+    }
+
+    bool threw = false;
+    try {
+        (void)group.start();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+    group.join();
+}
+
+VELADNS_TEST(unbound_client_async_resolve_and_timeout_cancel) {
+    // Local loopback UDP mock DNS server answering example.test -> 93.184.216.34 and dropping slow.test.
+    asio::io_context srv_io(1);
+    asio::ip::udp::socket udp(srv_io, asio::ip::udp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0));
+    const std::uint16_t port = udp.local_endpoint().port();
+    std::atomic<bool> stop_srv{false};
+
+    asio::co_spawn(
+        srv_io,
+        [&]() -> asio::awaitable<void> {
+        std::vector<std::uint8_t> buf(2048);
+        asio::ip::udp::endpoint remote;
+        while (!stop_srv.load()) {
+            std::error_code ec;
+            const std::size_t n = co_await udp.async_receive_from(asio::buffer(buf), remote, asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                break;
+            }
+            veladns::parsed_query pq;
+            if (!veladns::parse_query(std::span<const std::uint8_t>(buf.data(), n), pq)) {
+                continue;
+            }
+            if (pq.qname_ == "slow.example.net") {
+                continue;  // intentionally drop to exercise ub_cancel on timeout
+            }
+            auto reply = veladns::build_empty_reply(pq, std::span<const std::uint8_t>(buf.data(), n), veladns::dns_rcode_noerror);
+            reply.resize(pq.question_end_);
+            reply[6] = 0;
+            reply[7] = 1;
+            reply[10] = 0;
+            reply[11] = 0;
+            reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216, 34});
+            co_await udp.async_send_to(asio::buffer(reply), remote, asio::redirect_error(asio::use_awaitable, ec));
+        }
+        co_return;
+    },
+        asio::detached);
+    std::thread srv_thread([&]() {
+        srv_io.run();
+    });
+
+    asio::io_context client_io(asio::config_from_concurrency_hint(ASIO_CONCURRENCY_HINT_UNSAFE_IO));
+    veladns::logger log(veladns::log_level::error);
+    veladns::unbound_client ub(client_io, log);
+    veladns::unbound_options opts;
+    opts.validating_ = false;
+    opts.forward_port_ = port;
+    opts.msg_cache_mb_ = 1;
+    opts.rrset_cache_mb_ = 2;
+    std::string err;
+    ASSERT_TRUE(ub.init(opts, err));
+
+    veladns::unbound_result ok_res;
+    veladns::unbound_result timeout_res;
+    asio::co_spawn(
+        client_io,
+        [&]() -> asio::awaitable<void> {
+        ok_res = co_await ub.async_resolve("example.com", veladns::dns_type_a, veladns::dns_class_in, std::chrono::milliseconds(3000));
+        timeout_res = co_await ub.async_resolve("slow.example.net", veladns::dns_type_a, veladns::dns_class_in, std::chrono::milliseconds(80));
+        ub.stop();
+        co_return;
+    },
+        asio::detached);
+    client_io.run();
+
+    stop_srv.store(true);
+    asio::post(srv_io, [&]() {
+        std::error_code ec;
+        udp.close(ec);
+    });
+    srv_thread.join();
+
+    ASSERT_TRUE(ok_res.ok_);
+    ASSERT_EQ(ok_res.rcode_, 0);
+    ASSERT_TRUE(ok_res.havedata_);
+    veladns::response_info info;
+    ASSERT_TRUE(veladns::inspect_response(ok_res.answer_packet_, veladns::dns_type_a, info));
+    ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+    ASSERT_EQ(info.ipv4_answers_[0], ((93u << 24) | (184u << 16) | (216u << 8) | 34u));
+
+    ASSERT_FALSE(timeout_res.ok_);
+    ASSERT_TRUE(timeout_res.timed_out_);
+}

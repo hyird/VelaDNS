@@ -1,7 +1,10 @@
 * text=auto
 *.sh text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+CMakeLists.txt text eol=lf
+.clang-format text eol=lf
 Dockerfile text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
-*.tmpl text eol=lf
 *.rsc text eol=lf

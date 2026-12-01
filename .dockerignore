@@ -2,8 +2,11 @@
 .github
 .idea
 .vscode
+build
+build-*
 docs
 routeros
 tests
 *.md
 docker-compose.yml
+.clang-format

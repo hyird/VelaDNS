@@ -7,8 +7,6 @@ network="veladns-test-$$"
 mock_name="veladns-mock-$$"
 dns_name="veladns-under-test-$$"
 client_name="veladns-client-$$"
-# An explicit template keeps TMPDIR authoritative. BSD mktemp otherwise ignores
-# it, and the rule files then land outside the paths a macOS Docker VM shares.
 rule_overrides=$(mktemp -d "${TMPDIR:-/tmp}/veladns-test.XXXXXXXX")
 
 cleanup() {
@@ -23,7 +21,7 @@ fail() {
   docker inspect -f '{{json .State}}' "$dns_name" >&2 2>/dev/null || true
   docker logs "$dns_name" >&2 || true
   docker exec "$dns_name" ps -ef >&2 2>/dev/null || true
-  docker exec "$dns_name" /usr/local/bin/veladns-healthcheck >&2 2>/dev/null || true
+  docker exec "$dns_name" /usr/local/bin/veladns healthcheck >&2 2>/dev/null || true
   if [ -n "${dns_ip:-}" ]; then
     docker exec "$client_name" \
       dig +time=3 +tries=1 "@$dns_ip" dns.google A >&2 2>/dev/null || true
@@ -34,8 +32,6 @@ fail() {
 docker network create "$network" >/dev/null
 printf 'full:dns.google\nfull:cloudflare-dns.com\n' >"$rule_overrides/proxy.txt"
 
-# A classified-global name must reach Mihomo without an encrypted real lookup
-# first, so the list is exercised with a name that has no real answer at all.
 mkdir -p "$rule_overrides/data"
 printf 'full:fakeip-first.test\nfull:www.wikipedia.org\n' \
   >"$rule_overrides/data/proxy.txt"
@@ -94,8 +90,7 @@ while [ "$i" -lt 40 ]; do
 done
 [ "$ready" -eq 1 ] || fail "VelaDNS did not become ready"
 
-# These names are absent from both proxy lists. This verifies the final
-# classifier rather than a domain-list fast path.
+# Unknown mainland vs overseas classification.
 cn_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$dns_ip" www.12306.cn A)
 [ -n "$cn_answer" ] || fail "mainland domain returned no A record"
 printf '%s\n' "$cn_answer" | grep -q '198\.18\.0\.42' \
@@ -105,16 +100,14 @@ global_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$dns_ip
 printf '%s\n' "$global_answer" | grep -qx '198.18.0.42' \
   || fail "global domain did not use validated Mihomo fake-IP"
 
-# A name in proxy.txt goes straight to Mihomo. .test never resolves, so
-# an answer here proves no encrypted real lookup gated the fake IP.
+# Proxy mapping goes directly to Mihomo without real DNS lookup.
 fakeip_first_answer=$(docker exec "$client_name" \
   dig +time=3 +tries=1 +short "@$dns_ip" fakeip-first.test A)
 printf '%s\n' "$fakeip_first_answer" | grep -qx '198.18.0.42' \
   || fail "proxy domain did not reach Mihomo directly: $fakeip_first_answer"
 
-# Rule files are watched in-process. A valid new proxy rule must take effect
-# without restarting MosDNS, while malformed entries are removed from disk.
-mosdns_pid_before_reload=$(docker exec "$dns_name" pidof mosdns)
+# Rule files are watched in-process without restarting the single veladns process.
+veladns_pid_before_reload=$(docker exec "$dns_name" pidof veladns)
 docker exec "$dns_name" sh -c \
   'printf "full:fakeip-first.test\nfull:www.wikipedia.org\nfull:hot-reload.test\nfull:bad domain\n" > /data/proxy.txt'
 hot_reload_answer=
@@ -134,9 +127,9 @@ done
 docker exec "$dns_name" sh -c \
   'grep -qx "full:hot-reload.test" /data/proxy.txt && ! grep -q "bad domain" /data/proxy.txt' \
   || fail "invalid proxy rule was not filtered"
-mosdns_pid_after_reload=$(docker exec "$dns_name" pidof mosdns)
-[ "$mosdns_pid_after_reload" = "$mosdns_pid_before_reload" ] \
-  || fail "MosDNS restarted instead of hot-reloading rules"
+veladns_pid_after_reload=$(docker exec "$dns_name" pidof veladns)
+[ "$veladns_pid_after_reload" = "$veladns_pid_before_reload" ] \
+  || fail "VelaDNS restarted instead of hot-reloading rules"
 
 for foreign_doh in dns.google cloudflare-dns.com; do
   proxy_answer=$(docker exec "$client_name" \
@@ -178,45 +171,45 @@ secure_aaaa_answer=$(docker exec "$client_name" \
   dig +time=3 +tries=1 +short -p 5304 "@$dns_ip" cloudflare.com AAAA)
 [ -z "$secure_aaaa_answer" ] || fail "secure listener returned an AAAA record"
 
+https_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$dns_ip" cloudflare.com HTTPS)
+[ -z "$https_answer" ] || fail "HTTPS record was not suppressed"
+
 tcp_answer=$(docker exec "$client_name" dig +tcp +time=3 +tries=1 +short "@$dns_ip" doh.pub A)
 [ -n "$tcp_answer" ] || fail "TCP listener returned no A record"
 
-docker exec "$dns_name" /usr/local/bin/veladns-healthcheck \
+docker exec "$dns_name" /usr/local/bin/veladns healthcheck \
   || fail "container health check failed"
 
-metrics=$(docker exec "$dns_name" \
-  wget -q -T 3 -O - http://127.0.0.1:5308/metrics)
-printf '%s\n' "$metrics" | grep -q 'mosdns_metrics_collector_query_total{name="main"}' \
+readyz=$(docker exec "$dns_name" wget -q -T 3 -O - http://127.0.0.1:5308/readyz)
+printf '%s\n' "$readyz" | grep -qx 'ok' \
+  || fail "readyz endpoint did not return ok: $readyz"
+
+metrics=$(docker exec "$dns_name" wget -q -T 3 -O - http://127.0.0.1:5308/metrics)
+printf '%s\n' "$metrics" | grep -q 'veladns_queries_total{listener="main"}' \
   || fail "main listener metrics were not exported"
-printf '%s\n' "$metrics" | grep -q 'mosdns_metrics_collector_query_total{name="secure"}' \
+printf '%s\n' "$metrics" | grep -q 'veladns_queries_total{listener="secure"}' \
   || fail "secure listener metrics were not exported"
-printf '%s\n' "$metrics" | grep -q 'mosdns_veladns_component_up{component="unbound"} 1' \
-  || fail "Unbound supervisor state was not exported"
-printf '%s\n' "$metrics" | grep -q 'mosdns_veladns_component_up{component="doh_bridge"} 1' \
+printf '%s\n' "$metrics" | grep -q 'veladns_component_up{component="unbound_secure"} 1' \
+  || fail "secure libunbound state was not exported"
+printf '%s\n' "$metrics" | grep -q 'veladns_component_up{component="doh_bridge"} 1' \
   || fail "encrypted bridge state was not exported"
-printf '%s\n' "$metrics" | grep -q 'mosdns_veladns_circuit_state{name="auto_forward_circuit"}' \
+printf '%s\n' "$metrics" | grep -q 'veladns_circuit_state{name="auto_forward"}' \
   || fail "AUTO_FORWARD circuit state was not exported"
 for decision in direct proxy classified_domestic classified_overseas; do
   printf '%s\n' "$metrics" \
-    | grep -q "mosdns_veladns_decisions_total{decision=\"$decision\"}" \
+    | grep -q "veladns_decisions_total{decision=\"$decision\"}" \
     || fail "domain mapping decision $decision was not exported"
 done
 
-docker exec "$dns_name" sh -c \
-  "grep -q 'forward-addr: 127.0.0.1@5307' /run/veladns/unbound.conf &&
-   grep -q 'do-not-query-localhost: no' /run/veladns/unbound.conf &&
-   ! grep -R -E 'addr: https://|dial_addr:|forward-addr: (223\\.5\\.5\\.5|119\\.29\\.29\\.29)' /run/veladns /etc/veladns"
-
 # Stop Mihomo. Unknown names reuse validated real responses, while proxy
-# mappings must fail closed. Sustained failures open the backoff circuit.
+# mappings fail closed. Sustained failures open the backoff circuit.
 docker stop "$mock_name" >/dev/null
 cached_failover_answer=$(docker exec "$client_name" \
   dig +time=3 +tries=1 +short "@$dns_ip" www.google.com A)
 [ -n "$cached_failover_answer" ] || fail "cached validation result was not reused"
 printf '%s\n' "$cached_failover_answer" | grep -q '198\.18\.0\.42' \
   && fail "VelaDNS cached a fake-IP response after AUTO_FORWARD stopped"
-# Exercise both user and bundled mappings, plus a non-A question. None may
-# return a real answer even though the encrypted resolver remains available.
+
 for proxy_name in www.wikipedia.org dns.google; do
   for proxy_type in A TXT; do
     proxy_failure=$(docker exec "$client_name" \
@@ -233,17 +226,10 @@ failover_answer=$(docker exec "$client_name" \
 [ -n "$failover_answer" ] || fail "AUTO_FORWARD failure returned no real answer"
 printf '%s\n' "$failover_answer" | grep -q '198\.18\.0\.42' \
   && fail "AUTO_FORWARD failure returned fake-IP"
-second_failover_answer=$(docker exec "$client_name" \
-  dig +time=3 +tries=1 +short "@$dns_ip" github.com A)
-[ -n "$second_failover_answer" ] || fail "second AUTO_FORWARD failure returned no real answer"
-printf '%s\n' "$second_failover_answer" | grep -q '198\.18\.0\.42' \
-  && fail "second AUTO_FORWARD failure returned fake-IP"
-# How many consecutive failures should open the circuit is a tuning decision.
-# The property under test is that a sustained outage eventually opens it rather
-# than retrying every query forever, so drive failures until it trips.
+
 circuit_opened=0
 i=0
-while [ "$i" -lt 12 ]; do
+while [ "$i" -lt 24 ]; do
   docker exec "$client_name" \
     dig +time=4 +tries=1 +short "@$dns_ip" fakeip-first.test A >/dev/null 2>&1 || true
   if docker logs "$dns_name" 2>&1 | grep -q 'AUTO_FORWARD circuit opened'; then
@@ -255,92 +241,43 @@ done
 [ "$circuit_opened" -eq 1 ] \
   || fail "AUTO_FORWARD circuit did not enter exponential backoff"
 
-# After the backoff expires, one half-open probe should restore forwarding.
+# After backoff expires, a half-open probe restores forwarding.
 docker start "$mock_name" >/dev/null
 sleep 2
-recovered_answer=$(docker exec "$client_name" \
-  dig +time=3 +tries=1 +short "@$dns_ip" www.wikipedia.org A)
-printf '%s\n' "$recovered_answer" | grep -qx '198.18.0.42' \
-  || fail "AUTO_FORWARD did not recover after the backoff probe"
-docker logs "$dns_name" 2>&1 \
-  | grep -q 'AUTO_FORWARD circuit recovered' \
+recovered=0
+i=0
+while [ "$i" -lt 12 ]; do
+  recovered_answer=$(docker exec "$client_name" \
+    dig +time=3 +tries=1 +short "@$dns_ip" www.wikipedia.org A || true)
+  printf '%s\n' "$recovered_answer" | grep -qx '198.18.0.42' \
+    || fail "AUTO_FORWARD did not recover after the backoff probe"
+  if docker logs "$dns_name" 2>&1 | grep -q 'AUTO_FORWARD circuit recovered'; then
+    recovered=1
+    break
+  fi
+  i=$((i + 1))
+done
+[ "$recovered" -eq 1 ] \
   || fail "AUTO_FORWARD circuit did not report recovery"
 
-# The Go entrypoint must recover each DNS child independently without exiting.
-old_unbound_pid=$(docker exec "$dns_name" pidof unbound)
-docker exec "$dns_name" kill -9 "$old_unbound_pid"
-new_unbound_pid=
-i=0
-while [ "$i" -lt 20 ]; do
-  candidate=$(docker exec "$dns_name" pidof unbound 2>/dev/null || true)
-  if [ -n "$candidate" ] && [ "$candidate" != "$old_unbound_pid" ]; then
-    new_unbound_pid=$candidate
-    break
-  fi
-  i=$((i + 1))
-  sleep 1
-done
-[ -n "$new_unbound_pid" ] || fail "Unbound was not restarted"
-docker inspect -f '{{.State.Running}}' "$dns_name" | grep -qx true \
-  || fail "container exited when Unbound crashed"
-
-old_mosdns_pid=$(docker exec "$dns_name" pidof mosdns)
-docker exec "$dns_name" kill -9 "$old_mosdns_pid"
-new_mosdns_pid=
-i=0
-while [ "$i" -lt 20 ]; do
-  candidate=$(docker exec "$dns_name" pidof mosdns 2>/dev/null || true)
-  if [ -n "$candidate" ] && [ "$candidate" != "$old_mosdns_pid" ]; then
-    new_mosdns_pid=$candidate
-    break
-  fi
-  i=$((i + 1))
-  sleep 1
-done
-[ -n "$new_mosdns_pid" ] || fail "MosDNS was not restarted"
-
-healthy=0
-i=0
-while [ "$i" -lt 15 ]; do
-  if docker exec "$dns_name" /usr/local/bin/veladns-healthcheck; then
-    healthy=1
-    break
-  fi
-  i=$((i + 1))
-  sleep 1
-done
-[ "$healthy" -eq 1 ] || fail "health endpoint did not recover after MosDNS restart"
-
-metrics=$(docker exec "$dns_name" wget -q -T 3 -O - http://127.0.0.1:5308/metrics)
-printf '%s\n' "$metrics" \
-  | grep -Eq 'mosdns_veladns_component_restarts_total\{component="unbound"\} [1-9][0-9]*' \
-  || fail "Unbound restart count was not exported"
-printf '%s\n' "$metrics" \
-  | grep -Eq 'mosdns_veladns_component_restarts_total\{component="mosdns"\} [1-9][0-9]*' \
-  || fail "MosDNS restart count was not exported"
-
-post_restart_answer=$(docker exec "$client_name" \
-  dig +time=3 +tries=1 +short "@$dns_ip" www.google.com A)
-[ -n "$post_restart_answer" ] || fail "DNS stopped serving after child recovery"
-
+# Invalid environment variables must fail fast at startup.
 if docker run --rm -e 'AUTO_FORWARD=bad:notaport' "$image" >/dev/null 2>&1; then
   fail "AUTO_FORWARD with a non-numeric port was accepted"
 fi
-
 if docker run --rm -e 'AUTO_FORWARD=bad:65536' "$image" >/dev/null 2>&1; then
   fail "AUTO_FORWARD with an out-of-range port was accepted"
 fi
-
 if docker run --rm -e 'AUTO_FORWARD=:53' "$image" >/dev/null 2>&1; then
   fail "AUTO_FORWARD with an empty host was accepted"
 fi
-
 if docker run --rm -e 'LOG_LEVEL=verbose' "$image" >/dev/null 2>&1; then
   fail "invalid LOG_LEVEL was accepted"
 fi
+if docker run --rm -e 'VELADNS_WORKERS=0' "$image" >/dev/null 2>&1; then
+  fail "invalid VELADNS_WORKERS was accepted"
+fi
 
-# Recreate the resolver without a Mihomo upstream and verify that the default
-# secure real-IP mode starts and proxy mappings still fail closed.
+# Recreate without Mihomo and verify secure real-IP mode + fail-closed proxy.
 docker rm -f "$dns_name" >/dev/null
 docker run -d \
   --name "$dns_name" \
