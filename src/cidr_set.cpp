@@ -1,5 +1,7 @@
 #include "cidr_set.hpp"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -90,11 +92,12 @@ bool cidr_set::load_text(std::string_view text, std::string& error) {
         }
 
         std::string_view ip_part = line;
-        int prefix = 32;
+        const bool is_ipv6_candidate = (line.find(':') != std::string_view::npos);
+        int prefix = is_ipv6_candidate ? 128 : 32;
         if (const auto slash = line.find('/'); slash != std::string_view::npos) {
             ip_part = line.substr(0, slash);
             const std::string_view mask_part = line.substr(slash + 1);
-            if (mask_part.empty() || mask_part.size() > 2) {
+            if (mask_part.empty() || mask_part.size() > 3) {
                 error = "invalid CIDR prefix: " + std::string(line);
                 return false;
             }
@@ -106,11 +109,23 @@ bool cidr_set::load_text(std::string_view text, std::string& error) {
                 }
                 p = p * 10 + (ch - '0');
             }
-            if (p < 0 || p > 32) {
+            const int max_prefix = is_ipv6_candidate ? 128 : 32;
+            if (p < 0 || p > max_prefix) {
                 error = "CIDR prefix out of range: " + std::string(line);
                 return false;
             }
             prefix = p;
+        }
+
+        if (is_ipv6_candidate) {
+            struct in6_addr addr6{};
+            const std::string ip6_str(ip_part);
+            if (::inet_pton(AF_INET6, ip6_str.c_str(), &addr6) != 1) {
+                error = "invalid IPv6 address in CIDR: " + std::string(line);
+                return false;
+            }
+            // IPv6 is disabled in VelaDNS; skip valid IPv6 CIDRs from mixed rulesets.
+            continue;
         }
 
         std::uint32_t ip = 0;

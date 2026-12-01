@@ -12,6 +12,8 @@ VELADNS_TEST(cidr_set_merge_and_lookup) {
         "1.0.1.0/24\n"
         "1.0.2.0/24\n"
         "1.0.3.0/24 # adjacent merge\n"
+        "2001:250::/30\n"
+        "2408:8000::/20\n"
         "114.114.114.114/32\n";
     ASSERT_TRUE(set.load_text(text, err));
     ASSERT_EQ(set.size(), static_cast<std::size_t>(2));
@@ -38,4 +40,6 @@ VELADNS_TEST(cidr_set_rejects_invalid) {
     veladns::cidr_set set;
     std::string err;
     ASSERT_FALSE(set.load_text("1.2.3.4/33\n", err));
+    ASSERT_FALSE(set.load_text("2001:250::/129\n", err));
+    ASSERT_FALSE(set.load_text("2001:zzz::/32\n", err));
 }
