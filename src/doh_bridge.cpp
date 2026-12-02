@@ -382,7 +382,7 @@ asio::awaitable<std::string> doh_upstream::resolve_dial_ip() {
     co_return cached_dial_ips_[idx];
 }
 
-asio::awaitable<bool> doh_upstream::async_probe_startup() {
+asio::awaitable<bool> doh_upstream::async_probe_startup(bool final_attempt) {
     auto alive = alive_;
     const auto started = clock_type::now();
     auto query = build_query_packet(0x1337, "dns.google.", dns_type_a, dns_class_in, true, true, 1232);
@@ -394,7 +394,11 @@ asio::awaitable<bool> doh_upstream::async_probe_startup() {
         invalidate_dial_cache();
         fail_startup();
         record_observation(false, false, std::chrono::duration_cast<std::chrono::microseconds>(clock_type::now() - started));
-        log_.info("encrypted upstream %s is unavailable at startup; automatic retry remains enabled (no dial ip)", tag_.c_str());
+        if (final_attempt) {
+            log_.info("encrypted upstream %s is unavailable at startup; automatic retry remains enabled (no dial ip)", tag_.c_str());
+        } else {
+            log_.debug("encrypted upstream %s startup probe deferred (no dial ip)", tag_.c_str());
+        }
         co_return false;
     }
 
@@ -410,7 +414,12 @@ asio::awaitable<bool> doh_upstream::async_probe_startup() {
         invalidate_dial_cache();
         fail_startup();
         record_observation(false, false, elapsed);
-        log_.info("encrypted upstream %s is unavailable at startup; automatic retry remains enabled (%s)", tag_.c_str(), !http_res.ok_ ? http_res.error_.c_str() : (http_res.http_status_ != 200 ? "non-200 HTTP" : verr.c_str()));
+        const char* cause = !http_res.ok_ ? http_res.error_.c_str() : (http_res.http_status_ != 200 ? "non-200 HTTP" : verr.c_str());
+        if (final_attempt) {
+            log_.info("encrypted upstream %s is unavailable at startup; automatic retry remains enabled (%s)", tag_.c_str(), cause);
+        } else {
+            log_.debug("encrypted upstream %s startup probe deferred (%s)", tag_.c_str(), cause);
+        }
         co_return false;
     }
     succeed();
@@ -677,7 +686,7 @@ asio::awaitable<void> doh_bridge::run_startup_probes() {
     }
 
     auto alive = alive_;
-    auto run_wave = [this, alive](const std::vector<doh_upstream*>& targets) -> asio::awaitable<std::vector<doh_upstream*>> {
+    auto run_wave = [this, alive](const std::vector<doh_upstream*>& targets, bool final_attempt) -> asio::awaitable<std::vector<doh_upstream*>> {
         std::vector<doh_upstream*> failed;
         if (targets.empty() || !*alive || stopping_) {
             co_return failed;
@@ -697,10 +706,10 @@ asio::awaitable<void> doh_bridge::run_startup_probes() {
         for (doh_upstream* raw : targets) {
             asio::co_spawn(
                 io_,
-                [raw, b, alive]() -> asio::awaitable<void> {
+                [raw, b, alive, final_attempt]() -> asio::awaitable<void> {
                 bool ok = true;
                 if (*alive) {
-                    ok = co_await raw->async_probe_startup();
+                    ok = co_await raw->async_probe_startup(final_attempt);
                 }
                 if (!ok) {
                     b->failed_.push_back(raw);
@@ -717,35 +726,46 @@ asio::awaitable<void> doh_bridge::run_startup_probes() {
         co_return std::move(b->failed_);
     };
 
-    std::vector<doh_upstream*> initial_targets;
-    initial_targets.reserve(upstreams_.size());
+    std::vector<doh_upstream*> targets;
+    targets.reserve(upstreams_.size());
     for (auto& u : upstreams_) {
-        initial_targets.push_back(u.get());
+        targets.push_back(u.get());
     }
 
-    auto failed = co_await run_wave(initial_targets);
+    auto failed = co_await run_wave(targets, false);
     if (!*alive || stopping_ || failed.empty()) {
         co_return;
     }
 
-    // Retry once after a short delay to absorb container veth/bridge link-up or
-    // sidecar startup races without waiting for the first user DNS query.
-    startup_retry_timer_.expires_after(std::chrono::milliseconds(1500));
-    std::error_code wait_ec;
-    co_await startup_retry_timer_.async_wait(asio::redirect_error(asio::use_awaitable, wait_ec));
-    if (!*alive || stopping_ || wait_ec) {
-        co_return;
-    }
-
-    std::vector<doh_upstream*> retry_targets;
-    retry_targets.reserve(failed.size());
-    for (doh_upstream* raw : failed) {
-        if (raw->is_in_backoff()) {
-            retry_targets.push_back(raw);
+    // Retry with progressive delays (2s, 4s) to absorb RouterOS/Docker veth bridge
+    // link-up or Mihomo sidecar startup races without waiting for the first user query.
+    constexpr std::array<std::chrono::milliseconds, 2> retry_delays = {
+        std::chrono::milliseconds(2000),
+        std::chrono::milliseconds(4000),
+    };
+    for (std::size_t i = 0; i < retry_delays.size(); ++i) {
+        startup_retry_timer_.expires_after(retry_delays[i]);
+        std::error_code wait_ec;
+        co_await startup_retry_timer_.async_wait(asio::redirect_error(asio::use_awaitable, wait_ec));
+        if (!*alive || stopping_ || wait_ec) {
+            co_return;
         }
-    }
-    if (!retry_targets.empty()) {
-        (void)co_await run_wave(retry_targets);
+
+        std::vector<doh_upstream*> retry_targets;
+        retry_targets.reserve(failed.size());
+        for (doh_upstream* raw : failed) {
+            if (raw->is_in_backoff()) {
+                retry_targets.push_back(raw);
+            }
+        }
+        if (retry_targets.empty()) {
+            co_return;
+        }
+        const bool is_final = (i + 1 == retry_delays.size());
+        failed = co_await run_wave(retry_targets, is_final);
+        if (!*alive || stopping_ || failed.empty()) {
+            co_return;
+        }
     }
     co_return;
 }

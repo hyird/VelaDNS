@@ -67,7 +67,7 @@ public:
     doh_upstream& operator=(const doh_upstream&) = delete;
 
     [[nodiscard]] asio::awaitable<doh_exchange_result> async_exchange(std::vector<std::uint8_t> wire_query, bool allow_inline_probe = false);
-    [[nodiscard]] asio::awaitable<bool> async_probe_startup();
+    [[nodiscard]] asio::awaitable<bool> async_probe_startup(bool final_attempt = true);
     asio::awaitable<void> async_probe_half_open(permit p);
 
     [[nodiscard]] bool acquire(permit& out_permit, clock_type::time_point now = clock_type::now()) noexcept;
