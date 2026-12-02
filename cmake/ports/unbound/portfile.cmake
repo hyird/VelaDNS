@@ -11,6 +11,12 @@ vcpkg_extract_source_archive(
     SOURCE_BASE "unbound-${VERSION}"
 )
 
+if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+    set(VCPKG_MAKE_BUILD_TRIPLET "--host=aarch64-unknown-linux-musl")
+elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
+    set(VCPKG_MAKE_BUILD_TRIPLET "--host=armv7-unknown-linux-musleabihf")
+endif()
+
 vcpkg_make_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     COPY_SOURCE
