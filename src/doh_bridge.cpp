@@ -547,7 +547,7 @@ asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<st
     co_return out;
 }
 
-doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, metrics_registry& metrics, const logger& log) :
+doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, tcp_dns_client* bootstrap_client, metrics_registry& metrics, const logger& log) :
     io_(io),
     cfg_(cfg),
     metrics_(metrics),
@@ -556,13 +556,8 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, metrics_registry
     udp_sock_(io),
     tcp_acceptor_(io),
     startup_retry_timer_(io) {
-    if (cfg_.auto_enabled_) {
-        bootstrap_client_ = std::make_unique<tcp_dns_client>(io_, cfg_.auto_host_, cfg_.auto_port_);
-    }
-
-    if (cfg_.auto_enabled_) {
+    if (cfg_.auto_enabled_ && bootstrap_client != nullptr) {
         doh_tier_spec auto_tier;
-        auto_tier.name_ = "auto-forward";
         auto_tier.budget_ = doh_auto_tier_budget;
         auto_tier.stagger_delay_ = doh_auto_stagger_delay;
 
@@ -575,7 +570,7 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, metrics_registry
         };
         for (auto& s : auto_specs) {
             const auto idx = static_cast<std::size_t>(s.id_);
-            auto u = std::make_unique<doh_upstream>(std::move(s), io_, curl_, bootstrap_client_.get(), &metrics_.doh_upstreams_[idx], log_);
+            auto u = std::make_unique<doh_upstream>(std::move(s), io_, curl_, bootstrap_client, &metrics_.doh_upstreams_[idx], log_);
             doh_upstream* raw = u.get();
             upstreams_.push_back(std::move(u));
             auto_tier.resolvers_.push_back([raw](std::vector<std::uint8_t> q) -> asio::awaitable<doh_exchange_result> {
@@ -590,7 +585,6 @@ doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, metrics_registry
     }
 
     doh_tier_spec direct_tier;
-    direct_tier.name_ = "direct";
     direct_tier.budget_ = std::chrono::milliseconds(0);
     direct_tier.stagger_delay_ = doh_direct_stagger_delay;
 
@@ -664,14 +658,13 @@ bool doh_bridge::bind(std::string& error) {
         return false;
     }
 
-    up_ = true;
     stopping_ = false;
     metrics_.doh_bridge_up_ = true;
     return true;
 }
 
 void doh_bridge::serve() {
-    if (!up_ || stopping_) {
+    if (listen_port_ == 0 || stopping_) {
         return;
     }
     asio::co_spawn(io_, udp_loop(), asio::detached);
@@ -763,7 +756,6 @@ void doh_bridge::stop() noexcept {
     }
     *alive_ = false;
     stopping_ = true;
-    up_ = false;
     metrics_.doh_bridge_up_ = false;
     startup_retry_timer_.cancel();
     std::error_code ec;
@@ -773,9 +765,6 @@ void doh_bridge::stop() noexcept {
         close_tcp_socket(*sock);
     }
     active_tcp_sockets_.clear();
-    if (bootstrap_client_) {
-        bootstrap_client_->stop();
-    }
     curl_.stop();
 }
 

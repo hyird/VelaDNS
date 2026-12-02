@@ -34,7 +34,6 @@ struct doh_exchange_result final {
 using doh_resolver_fn = std::function<asio::awaitable<doh_exchange_result>(std::vector<std::uint8_t>)>;
 
 struct doh_tier_spec final {
-    std::string name_{};
     std::vector<doh_resolver_fn> resolvers_{};
     std::chrono::milliseconds budget_{0};
     std::chrono::milliseconds stagger_delay_{0};
@@ -80,15 +79,6 @@ public:
     [[nodiscard]] bool is_in_backoff() const noexcept {
         return backoff_step_ > 0;
     }
-    [[nodiscard]] unsigned backoff_step() const noexcept {
-        return backoff_step_;
-    }
-    [[nodiscard]] bool probing() const noexcept {
-        return probing_;
-    }
-    [[nodiscard]] const std::string& tag() const noexcept {
-        return tag_;
-    }
 
     [[nodiscard]] static std::chrono::milliseconds jitter_backoff(unsigned step);
 
@@ -120,13 +110,12 @@ private:
 // validating libunbound context over tiered, staggered-hedging HTTP/2 DoH.
 class doh_bridge final {
 public:
-    doh_bridge(asio::io_context& io, const config& cfg, metrics_registry& metrics, const logger& log);
+    doh_bridge(asio::io_context& io, const config& cfg, tcp_dns_client* bootstrap_client, metrics_registry& metrics, const logger& log);
     ~doh_bridge();
 
     doh_bridge(const doh_bridge&) = delete;
     doh_bridge& operator=(const doh_bridge&) = delete;
 
-    // Two-phase: bind() binds loopback TCP+UDP without starting loops; serve() opens admission.
     [[nodiscard]] bool bind(std::string& error);
     void serve();
     asio::awaitable<void> run_startup_probes();
@@ -134,9 +123,6 @@ public:
 
     [[nodiscard]] std::uint16_t listen_port() const noexcept {
         return listen_port_;
-    }
-    [[nodiscard]] bool is_up() const noexcept {
-        return up_;
     }
 
 private:
@@ -152,7 +138,6 @@ private:
     const logger& log_;
 
     curl_multi_asio curl_;
-    std::unique_ptr<tcp_dns_client> bootstrap_client_{};
     std::vector<std::unique_ptr<doh_upstream>> upstreams_{};
     std::vector<doh_tier_spec> tiers_{};
     std::vector<doh_tier_spec> inline_probe_tiers_{};
@@ -162,7 +147,6 @@ private:
     asio::steady_timer startup_retry_timer_;
     std::unordered_set<std::shared_ptr<asio::ip::tcp::socket>> active_tcp_sockets_{};
     std::uint16_t listen_port_{0};
-    bool up_{false};
     bool stopping_{false};
     std::chrono::steady_clock::time_point last_warn_{};
     std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};

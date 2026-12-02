@@ -103,20 +103,6 @@ bool parse_log_level(const std::string& raw, log_level& out) noexcept {
     return false;
 }
 
-const char* log_level_name(log_level level) noexcept {
-    switch (level) {
-        case log_level::debug:
-            return "debug";
-        case log_level::info:
-            return "info";
-        case log_level::warn:
-            return "warn";
-        case log_level::error:
-            return "error";
-    }
-    return "warn";
-}
-
 bool load_config_from_env(config& out, std::string& error) {
     config cfg;
     cfg.auto_forward_raw_ = env_or("AUTO_FORWARD", "no");

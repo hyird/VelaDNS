@@ -21,7 +21,6 @@ inline void close_tcp_socket(asio::ip::tcp::socket& sock) noexcept {
 
 struct tcp_dns_result final {
     bool ok_{false};
-    bool timed_out_{false};
     bool canceled_{false};
     std::string error_{};
     std::vector<std::uint8_t> response_{};
@@ -39,14 +38,6 @@ public:
 
     [[nodiscard]] asio::awaitable<tcp_dns_result> async_exchange(std::vector<std::uint8_t> query, std::chrono::milliseconds timeout);
     void stop() noexcept;
-
-    [[nodiscard]] const std::string& host() const noexcept {
-        return host_;
-    }
-
-    [[nodiscard]] std::uint16_t port() const noexcept {
-        return port_;
-    }
 
 private:
     enum class conn_state : std::uint8_t {

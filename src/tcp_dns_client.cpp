@@ -278,7 +278,6 @@ asio::awaitable<tcp_dns_result> tcp_dns_client::async_exchange(std::vector<std::
         res.canceled_ = true;
         res.error_ = "canceled";
     } else {
-        res.timed_out_ = true;
         res.error_ = "timeout";
     }
     co_return res;

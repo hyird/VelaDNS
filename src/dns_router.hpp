@@ -62,7 +62,6 @@ private:
     struct resolve_outcome final {
         bool ok_{false};
         bool bogus_{false};
-        bool timed_out_{false};
         bool canceled_{false};
         std::uint8_t rcode_{dns_rcode_servfail};
         response_info info_{};
@@ -77,7 +76,6 @@ private:
     };
 
     struct singleflight_entry final {
-        bool done_{false};
         resolve_outcome outcome_{};
         std::vector<std::shared_ptr<asio::steady_timer>> waiters_{};
     };

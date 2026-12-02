@@ -38,7 +38,6 @@ VELADNS_TEST(doh_tier_fast_primary_skips_secondary) {
     int secondary_calls = 0;
 
     veladns::doh_tier_spec tier;
-    tier.name_ = "fast";
     tier.stagger_delay_ = std::chrono::milliseconds(150);
     tier.resolvers_.push_back([](std::vector<std::uint8_t>) -> asio::awaitable<veladns::doh_exchange_result> {
         veladns::doh_exchange_result r;
@@ -68,7 +67,6 @@ VELADNS_TEST(doh_tier_staggered_hedge_bypasses_hung_primary_and_cancels_it) {
     bool primary_canceled = false;
 
     veladns::doh_tier_spec tier;
-    tier.name_ = "hedge";
     tier.budget_ = std::chrono::milliseconds(1000);
     tier.stagger_delay_ = std::chrono::milliseconds(40);
 
@@ -112,7 +110,6 @@ VELADNS_TEST(doh_tier_immediate_failover_skips_stagger_delay) {
     asio::io_context io(1);
 
     veladns::doh_tier_spec tier;
-    tier.name_ = "skip-stagger";
     tier.stagger_delay_ = std::chrono::milliseconds(500);
 
     tier.resolvers_.push_back([](std::vector<std::uint8_t>) -> asio::awaitable<veladns::doh_exchange_result> {
@@ -143,7 +140,6 @@ VELADNS_TEST(doh_tiers_budget_isolation_falls_through_to_tier2) {
     bool tier1_canceled = false;
 
     veladns::doh_tier_spec tier1;
-    tier1.name_ = "auto-forward";
     tier1.budget_ = std::chrono::milliseconds(60);
     tier1.stagger_delay_ = std::chrono::milliseconds(20);
     tier1.resolvers_.push_back([&](std::vector<std::uint8_t>) -> asio::awaitable<veladns::doh_exchange_result> {
@@ -160,7 +156,6 @@ VELADNS_TEST(doh_tiers_budget_isolation_falls_through_to_tier2) {
     });
 
     veladns::doh_tier_spec tier2;
-    tier2.name_ = "direct";
     tier2.budget_ = std::chrono::milliseconds(0);
     tier2.stagger_delay_ = std::chrono::milliseconds(20);
     tier2.resolvers_.push_back([](std::vector<std::uint8_t>) -> asio::awaitable<veladns::doh_exchange_result> {

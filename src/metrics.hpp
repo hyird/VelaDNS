@@ -83,12 +83,7 @@ struct doh_upstream_counters final {
 // Single-threaded metrics registry owned by the main Asio reactor thread (zero locks, zero atomics).
 class metrics_registry final {
 public:
-    explicit metrics_registry(bool auto_forward_enabled = false) noexcept :
-        auto_forward_enabled_(auto_forward_enabled) {}
-
-    [[nodiscard]] bool auto_forward_enabled() const noexcept {
-        return auto_forward_enabled_;
-    }
+    metrics_registry() noexcept = default;
 
     void inc_decision(decision_kind d) noexcept {
         decisions_[static_cast<std::size_t>(d)] += 1;
@@ -114,9 +109,6 @@ public:
     bool unbound_recursive_up_{false};
 
     std::array<doh_upstream_counters, static_cast<std::size_t>(doh_upstream_id::count)> doh_upstreams_{};
-
-private:
-    bool auto_forward_enabled_{false};
 };
 
 }  // namespace veladns

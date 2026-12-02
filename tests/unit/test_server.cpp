@@ -255,13 +255,13 @@ VELADNS_TEST(single_thread_server_routing_admin_reload_and_tcp_reuse) {
     init_rules->user_proxy_domains_ = init_user_proxy;
 
     veladns::logger log(veladns::log_level::error);
-    veladns::metrics_registry metrics(true);
+    veladns::metrics_registry metrics;
     asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
     veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
     ASSERT_TRUE(router.init(err));
 
-    veladns::dns_server server(io, cfg, router, metrics, log);
+    veladns::dns_server server(io, cfg, router, metrics);
     ASSERT_TRUE(server.bind(err));
     server.serve();
 
@@ -392,13 +392,13 @@ VELADNS_TEST(server_proxy_fail_closed_without_auto_forward) {
     init_rules->user_proxy_domains_ = init_user_proxy;
 
     veladns::logger log(veladns::log_level::error);
-    veladns::metrics_registry metrics(false);
+    veladns::metrics_registry metrics;
     asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
     veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
     ASSERT_TRUE(router.init(err));
 
-    veladns::dns_server server(io, cfg, router, metrics, log);
+    veladns::dns_server server(io, cfg, router, metrics);
     ASSERT_TRUE(server.bind(err));
     server.serve();
 
@@ -434,11 +434,11 @@ VELADNS_TEST(server_bind_failure_reports_error) {
     auto bundled_proxy = std::make_shared<veladns::domain_matcher>();
     auto init_rules = std::make_shared<veladns::rule_snapshot>();
     veladns::logger log(veladns::log_level::error);
-    veladns::metrics_registry metrics(false);
+    veladns::metrics_registry metrics;
     asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
     veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
-    veladns::dns_server server(io, cfg, router, metrics, log);
+    veladns::dns_server server(io, cfg, router, metrics);
     std::string err;
     ASSERT_FALSE(server.bind(err));
     ASSERT_FALSE(err.empty());

@@ -29,7 +29,6 @@ public:
     [[nodiscard]] bool load_bundled_file(const std::string& path, std::string& error);
 
     [[nodiscard]] bool match(std::string_view normalized_qname) const;
-    [[nodiscard]] bool empty() const noexcept;
 
 private:
     struct transparent_hash final {

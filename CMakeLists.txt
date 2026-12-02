@@ -146,7 +146,7 @@ if(VELADNS_ENABLE_TESTS)
         tests/unit/test_circuit.cpp
         tests/unit/test_http_admin.cpp
         tests/unit/test_doh_bridge.cpp
-        tests/unit/test_worker.cpp
+        tests/unit/test_server.cpp
     )
     target_link_libraries(veladns_unit_tests PRIVATE veladns_core)
     add_test(NAME veladns_unit_tests COMMAND veladns_unit_tests)

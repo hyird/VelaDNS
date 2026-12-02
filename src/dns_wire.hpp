@@ -42,10 +42,6 @@ struct parsed_query final {
     [[nodiscard]] bool rd() const noexcept {
         return (flags_ & 0x0100u) != 0;
     }
-
-    [[nodiscard]] bool cd() const noexcept {
-        return (flags_ & 0x0010u) != 0;
-    }
 };
 
 struct response_info final {

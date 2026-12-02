@@ -10,7 +10,6 @@
 
 #include "config.hpp"
 #include "dns_router.hpp"
-#include "logger.hpp"
 #include "metrics.hpp"
 
 namespace veladns {
@@ -27,7 +26,6 @@ public:
         const config& cfg,
         dns_router& router,
         metrics_registry& metrics,
-        const logger& log,
         std::size_t max_in_flight = default_max_in_flight_queries,
         std::size_t max_tcp_clients = default_max_tcp_clients);
 
@@ -64,7 +62,6 @@ private:
     config cfg_;
     dns_router& router_;
     metrics_registry& metrics_;
-    const logger& log_;
 
     std::size_t max_in_flight_{default_max_in_flight_queries};
     std::size_t max_tcp_clients_{default_max_tcp_clients};

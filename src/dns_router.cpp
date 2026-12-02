@@ -89,7 +89,7 @@ bool dns_router::init(std::string& error) {
         auto_forward_circuit_ = std::make_unique<circuit_breaker>(std::move(copts), log_, std::move(chooks));
     }
 
-    doh_bridge_ = std::make_unique<doh_bridge>(io_, cfg_, metrics_, log_);
+    doh_bridge_ = std::make_unique<doh_bridge>(io_, cfg_, auto_forward_client_.get(), metrics_, log_);
     if (!doh_bridge_->bind(error)) {
         return false;
     }
@@ -152,7 +152,6 @@ void dns_router::stop() noexcept {
     stopping_ = true;
 
     for (auto& [key, entry] : in_flight_secure_) {
-        entry->done_ = true;
         entry->outcome_.canceled_ = true;
         for (const auto& w : entry->waiters_) {
             w->cancel();
@@ -217,7 +216,6 @@ asio::awaitable<dns_router::resolve_outcome> dns_router::resolve_unbound(unbound
         co_return out;
     }
     if (ur.timed_out_ || !ur.ok_) {
-        out.timed_out_ = ur.timed_out_;
         co_return out;
     }
 
@@ -283,7 +281,6 @@ asio::awaitable<dns_router::resolve_outcome> dns_router::resolve_secure_singlefl
             secure_cache_.put(cache_key, res.packet_, ttl);
         }
         entry->outcome_ = res;
-        entry->done_ = true;
         in_flight_secure_.erase(cache_key);
         for (const auto& w : entry->waiters_) {
             w->cancel();

@@ -20,7 +20,7 @@ class rule_publisher final {
 public:
     using update_callback = std::function<void(std::shared_ptr<const rule_snapshot>)>;
 
-    rule_publisher(asio::io_context& io, std::string direct_path, std::string proxy_path, const logger& log, update_callback on_update = {});
+    rule_publisher(asio::io_context& io, std::string direct_path, std::string proxy_path, const logger& log);
     ~rule_publisher();
 
     rule_publisher(const rule_publisher&) = delete;
@@ -33,8 +33,6 @@ public:
     [[nodiscard]] bool load_initial(std::shared_ptr<const rule_snapshot>& out_snapshot, std::string& error);
     [[nodiscard]] bool start(std::string& error);
     void stop() noexcept;
-
-    void publish(std::shared_ptr<const rule_snapshot> snapshot);
 
 private:
     asio::awaitable<void> watch_loop();
@@ -52,7 +50,6 @@ private:
     std::shared_ptr<const domain_matcher> current_proxy_{};
 
     int inotify_fd_{-1};
-    int watch_wd_{-1};
     std::unique_ptr<asio::posix::stream_descriptor> desc_{};
     asio::steady_timer debounce_timer_;
     bool pending_direct_{false};

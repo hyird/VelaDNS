@@ -17,12 +17,11 @@ constexpr auto reload_debounce = std::chrono::milliseconds(200);
 
 }  // namespace
 
-rule_publisher::rule_publisher(asio::io_context& io, std::string direct_path, std::string proxy_path, const logger& log, update_callback on_update) :
+rule_publisher::rule_publisher(asio::io_context& io, std::string direct_path, std::string proxy_path, const logger& log) :
     io_(io),
     direct_file_(std::move(direct_path)),
     proxy_file_(std::move(proxy_path)),
     log_(log),
-    on_update_(std::move(on_update)),
     debounce_timer_(io) {}
 
 rule_publisher::~rule_publisher() {
@@ -46,12 +45,6 @@ bool rule_publisher::load_initial(std::shared_ptr<const rule_snapshot>& out_snap
     return true;
 }
 
-void rule_publisher::publish(std::shared_ptr<const rule_snapshot> snapshot) {
-    if (on_update_) {
-        on_update_(std::move(snapshot));
-    }
-}
-
 bool rule_publisher::start(std::string& error) {
     inotify_fd_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd_ < 0) {
@@ -59,8 +52,7 @@ bool rule_publisher::start(std::string& error) {
         return false;
     }
     const std::string dir = std::filesystem::path(direct_file_.path()).parent_path().string();
-    watch_wd_ = ::inotify_add_watch(inotify_fd_, dir.c_str(), IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM);
-    if (watch_wd_ < 0) {
+    if (::inotify_add_watch(inotify_fd_, dir.c_str(), IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM) < 0) {
         error = "inotify_add_watch(" + dir + "): " + std::strerror(errno);
         ::close(inotify_fd_);
         inotify_fd_ = -1;
@@ -195,11 +187,11 @@ void rule_publisher::perform_reload() {
             }
         }
     }
-    if (changed) {
+    if (changed && on_update_) {
         auto snap = std::make_shared<rule_snapshot>();
         snap->direct_domains_ = current_direct_;
         snap->user_proxy_domains_ = current_proxy_;
-        publish(std::move(snap));
+        on_update_(std::move(snap));
     }
 }
 

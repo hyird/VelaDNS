@@ -241,17 +241,11 @@ void unbound_client::stop() noexcept {
 void unbound_client::on_ub_complete(void* mydata, int err, struct ub_result* result) {
     auto* req = static_cast<request*>(mydata);
     if (req != nullptr && !req->completed_) {
-        req->result_.ub_err_ = err;
         if (err == 0 && result != nullptr) {
             req->result_.ok_ = true;
             req->result_.rcode_ = result->rcode;
             req->result_.havedata_ = (result->havedata != 0);
-            req->result_.nxdomain_ = (result->nxdomain != 0);
-            req->result_.secure_ = (result->secure != 0);
             req->result_.bogus_ = (result->bogus != 0);
-            if (result->why_bogus != nullptr) {
-                req->result_.why_bogus_ = result->why_bogus;
-            }
             if (result->answer_packet != nullptr && result->answer_len > 0) {
                 const auto* bytes = reinterpret_cast<const std::uint8_t*>(result->answer_packet);
                 req->result_.answer_packet_.assign(bytes, bytes + result->answer_len);
@@ -301,10 +295,8 @@ asio::awaitable<unbound_result> unbound_client::async_resolve(std::string qname,
     if (rc != 0) {
         in_flight_.erase(req.get());
         res.ok_ = false;
-        res.ub_err_ = rc;
         co_return res;
     }
-    req->async_id_ = async_id;
 
     req->wakeup_.expires_after(timeout);
     std::error_code ec;

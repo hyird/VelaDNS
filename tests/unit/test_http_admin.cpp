@@ -29,7 +29,7 @@ VELADNS_TEST(http_admin_parser_rfc_checks) {
 }
 
 VELADNS_TEST(http_admin_dispatch_endpoints) {
-    veladns::metrics_registry reg(true);
+    veladns::metrics_registry reg;
     reg.doh_bridge_up_ = true;
     reg.unbound_secure_up_ = true;
     reg.unbound_recursive_up_ = true;

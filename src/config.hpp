@@ -32,7 +32,6 @@ struct config final {
 
 [[nodiscard]] bool parse_forward_endpoint(const std::string& raw, std::string& host, std::uint16_t& port, std::string& error);
 [[nodiscard]] bool parse_log_level(const std::string& raw, log_level& out) noexcept;
-[[nodiscard]] const char* log_level_name(log_level level) noexcept;
 [[nodiscard]] bool load_config_from_env(config& out, std::string& error);
 [[nodiscard]] bool prepare_data_files(const config& cfg, std::string& error);
 [[nodiscard]] std::string resolve_trust_anchor_path(const config& cfg);

@@ -2,15 +2,8 @@
 
 #include <cstdio>
 #include <ctime>
-#include <mutex>
 
 namespace veladns {
-
-namespace {
-
-std::mutex g_log_mutex;
-
-}  // namespace
 
 void logger::log_formatted(log_level l, const char* tag, const char* fmt, va_list ap) const {
     if (!enabled(l)) {
@@ -25,7 +18,6 @@ void logger::log_formatted(log_level l, const char* tag, const char* fmt, va_lis
     char ts[32];
     std::strftime(ts, sizeof(ts), "%Y/%m/%d %H:%M:%S", &tm_buf);
 
-    const std::lock_guard lock(g_log_mutex);
     std::fprintf(stderr, "%s [VelaDNS] %s %s\n", ts, tag, body);
     std::fflush(stderr);
 }

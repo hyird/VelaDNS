@@ -19,13 +19,9 @@ struct unbound_result final {
     bool ok_{false};
     bool timed_out_{false};
     bool canceled_{false};
-    int ub_err_{0};
     int rcode_{2};
     bool havedata_{false};
-    bool nxdomain_{false};
-    bool secure_{false};
     bool bogus_{false};
-    std::string why_bogus_{};
     std::vector<std::uint8_t> answer_packet_{};
 };
 
@@ -60,7 +56,6 @@ public:
 private:
     struct request final {
         bool completed_{false};
-        int async_id_{0};
         unbound_result result_{};
         asio::steady_timer wakeup_;
 

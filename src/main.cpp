@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     }
 
     auto private_domains = veladns::build_private_domains_matcher();
-    veladns::metrics_registry metrics(cfg.auto_enabled_);
+    veladns::metrics_registry metrics;
 
     // Single-threaded Asio reactor on the main thread: drives DNS UDP/TCP, HTTP admin,
     // DoH bridge, libunbound async callbacks, inotify rule hot-reload, and signals.
@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    veladns::dns_server server(io, cfg, router, metrics, log);
+    veladns::dns_server server(io, cfg, router, metrics);
     if (!server.bind(err)) {
         log.error("server bind failed: %s", err.c_str());
         router.stop();

@@ -246,10 +246,6 @@ bool domain_matcher::match(std::string_view normalized_qname) const {
     return false;
 }
 
-bool domain_matcher::empty() const noexcept {
-    return full_matches_.empty() && (trie_nodes_.empty() || trie_nodes_[0].children_.empty()) && keywords_.empty() && regexps_.empty();
-}
-
 bool normalize_domain_pattern(std::string_view raw, std::string& out_domain, std::string& error) {
     std::string p;
     p.reserve(raw.size());
