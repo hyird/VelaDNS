@@ -39,3 +39,35 @@ VELADNS_TEST(lru_cache_ttl_and_eviction) {
     // Expire k1 at t0+61s.
     ASSERT_FALSE(cache.get(k1, t0 + std::chrono::seconds(61)).has_value());
 }
+
+VELADNS_TEST(lru_cache_prefetch_threshold) {
+    veladns::dns_lru_cache cache(4);
+    const auto t0 = veladns::dns_lru_cache::clock_type::now();
+
+    auto pkt = veladns::build_query_packet(1, "prefetch.example", veladns::dns_type_a, veladns::dns_class_in, false, false, 512);
+    pkt[2] = 0x81;
+    pkt[3] = 0x80;
+    pkt[7] = 1;
+    pkt.insert(pkt.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64, 0x00, 0x04, 1, 2, 3, 4});
+
+    const veladns::dns_lru_cache::key k{"prefetch.example", veladns::dns_type_a, veladns::dns_class_in};
+    cache.put(k, pkt, 100, t0);
+
+    bool needs_prefetch = false;
+    // At t0+50s (50% remaining): no prefetch.
+    ASSERT_TRUE(cache.get_with_prefetch(k, needs_prefetch, t0 + std::chrono::seconds(50)).has_value());
+    ASSERT_FALSE(needs_prefetch);
+
+    // At t0+92s (8% remaining <= 10%): triggers prefetch once.
+    ASSERT_TRUE(cache.get_with_prefetch(k, needs_prefetch, t0 + std::chrono::seconds(92)).has_value());
+    ASSERT_TRUE(needs_prefetch);
+
+    // Subsequent hit at t0+93s does not re-trigger prefetch.
+    ASSERT_TRUE(cache.get_with_prefetch(k, needs_prefetch, t0 + std::chrono::seconds(93)).has_value());
+    ASSERT_FALSE(needs_prefetch);
+
+    // Updating entry resets prefetch state.
+    cache.put(k, pkt, 100, t0 + std::chrono::seconds(93));
+    ASSERT_TRUE(cache.get_with_prefetch(k, needs_prefetch, t0 + std::chrono::seconds(185)).has_value());
+    ASSERT_TRUE(needs_prefetch);
+}

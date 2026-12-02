@@ -3,7 +3,6 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -18,17 +17,13 @@ constexpr auto reload_debounce = std::chrono::milliseconds(200);
 
 }  // namespace
 
-rule_publisher::rule_publisher(asio::io_context& io, std::string direct_path, std::string proxy_path, std::vector<std::string> proxy_includes, std::size_t worker_count, const logger& log) :
+rule_publisher::rule_publisher(asio::io_context& io, std::string direct_path, std::string proxy_path, const logger& log, update_callback on_update) :
     io_(io),
-    direct_file_(std::move(direct_path), {}),
-    proxy_file_(std::move(proxy_path), std::move(proxy_includes)),
+    direct_file_(std::move(direct_path)),
+    proxy_file_(std::move(proxy_path)),
     log_(log),
-    debounce_timer_(io) {
-    mailboxes_.reserve(worker_count);
-    for (std::size_t i = 0; i < worker_count; ++i) {
-        mailboxes_.push_back(std::make_unique<rule_mailbox>());
-    }
-}
+    on_update_(std::move(on_update)),
+    debounce_timer_(io) {}
 
 rule_publisher::~rule_publisher() {
     stop();
@@ -46,21 +41,14 @@ bool rule_publisher::load_initial(std::shared_ptr<const rule_snapshot>& out_snap
     }
     auto snap = std::make_shared<rule_snapshot>();
     snap->direct_domains_ = current_direct_;
-    snap->proxy_domains_ = current_proxy_;
+    snap->user_proxy_domains_ = current_proxy_;
     out_snapshot = std::move(snap);
     return true;
 }
 
 void rule_publisher::publish(std::shared_ptr<const rule_snapshot> snapshot) {
-    // Prepare phase: allocate all worker mailbox nodes before mutating any worker slot.
-    std::vector<std::unique_ptr<std::shared_ptr<const rule_snapshot>>> nodes;
-    nodes.reserve(mailboxes_.size());
-    for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
-        nodes.push_back(std::make_unique<std::shared_ptr<const rule_snapshot>>(snapshot));
-    }
-    // Commit phase (noexcept): exchange into every homogeneous worker mailbox.
-    for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
-        std::unique_ptr<std::shared_ptr<const rule_snapshot>> superseded(mailboxes_[i]->pending_.exchange(nodes[i].release(), std::memory_order_acq_rel));
+    if (on_update_) {
+        on_update_(std::move(snapshot));
     }
 }
 
@@ -210,7 +198,7 @@ void rule_publisher::perform_reload() {
     if (changed) {
         auto snap = std::make_shared<rule_snapshot>();
         snap->direct_domains_ = current_direct_;
-        snap->proxy_domains_ = current_proxy_;
+        snap->user_proxy_domains_ = current_proxy_;
         publish(std::move(snap));
     }
 }

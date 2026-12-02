@@ -19,8 +19,6 @@ struct config final {
     log_level level_{log_level::warn};
     int unbound_verbosity_{0};
 
-    int workers_{1};
-
     std::string data_dir_{"/data"};
     std::string defaults_dir_{"/etc/veladns/defaults"};
     std::string bundled_rules_dir_{"/usr/share/veladns/rules"};

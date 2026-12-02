@@ -17,13 +17,16 @@
 
 #include "cidr_set.hpp"
 #include "config.hpp"
+#include "dns_router.hpp"
+#include "dns_server.hpp"
 #include "dns_wire.hpp"
 #include "domain_rules.hpp"
 #include "logger.hpp"
 #include "metrics.hpp"
 #include "rule_publisher.hpp"
+#include "tcp_dns_client.hpp"
 #include "test_harness.hpp"
-#include "worker.hpp"
+#include "unbound_client.hpp"
 
 namespace {
 
@@ -116,7 +119,7 @@ std::string http_get(std::uint16_t port, const std::string& path) {
     return resp;
 }
 
-// Minimal mock Mihomo TCP DNS server answering 198.18.0.42 for any A query.
+// Persistent RFC 7766 mock Mihomo TCP DNS server answering 198.18.0.42 for any A query.
 class mock_mihomo_tcp final {
 public:
     mock_mihomo_tcp() :
@@ -137,6 +140,10 @@ public:
         return port_;
     }
 
+    [[nodiscard]] int accept_count() const noexcept {
+        return accept_count_.load();
+    }
+
     void stop() {
         if (stopped_.exchange(true)) {
             return;
@@ -144,6 +151,10 @@ public:
         asio::post(io_, [this]() {
             std::error_code ec;
             acc_.close(ec);
+            for (const auto& s : active_) {
+                veladns::close_tcp_socket(*s);
+            }
+            active_.clear();
         });
         if (thread_.joinable()) {
             thread_.join();
@@ -158,42 +169,50 @@ private:
             if (ec) {
                 break;
             }
-            asio::co_spawn(io_, serve_client(std::move(sock)), asio::detached);
+            accept_count_.fetch_add(1);
+            auto shared = std::make_shared<asio::ip::tcp::socket>(std::move(sock));
+            active_.push_back(shared);
+            asio::co_spawn(io_, serve_client(std::move(shared)), asio::detached);
         }
         co_return;
     }
 
-    asio::awaitable<void> serve_client(asio::ip::tcp::socket sock) {
+    asio::awaitable<void> serve_client(std::shared_ptr<asio::ip::tcp::socket> sock) {
         std::error_code ec;
-        std::array<std::uint8_t, 2> lbuf{};
-        co_await asio::async_read(sock, asio::buffer(lbuf), asio::redirect_error(asio::use_awaitable, ec));
-        if (ec) {
-            co_return;
-        }
-        const std::uint16_t len = static_cast<std::uint16_t>((static_cast<std::uint16_t>(lbuf[0]) << 8) | lbuf[1]);
-        std::vector<std::uint8_t> req(len);
-        co_await asio::async_read(sock, asio::buffer(req), asio::redirect_error(asio::use_awaitable, ec));
-        if (ec) {
-            co_return;
-        }
-        veladns::parsed_query pq;
-        if (!veladns::parse_query(req, pq)) {
-            co_return;
-        }
-        std::vector<std::uint8_t> reply = veladns::build_empty_reply(pq, req, veladns::dns_rcode_noerror);
-        // Strip EDNS OPT if present and append single A record 198.18.0.42 (TTL 1).
-        reply.resize(pq.question_end_);
-        reply[6] = 0;
-        reply[7] = 1;  // ANCOUNT=1
-        reply[10] = 0;
-        reply[11] = 0;  // ARCOUNT=0
-        reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 198, 18, 0, 42});
+        while (!stopped_) {
+            std::array<std::uint8_t, 2> lbuf{};
+            co_await asio::async_read(*sock, asio::buffer(lbuf), asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                break;
+            }
+            const std::uint16_t len = static_cast<std::uint16_t>((static_cast<std::uint16_t>(lbuf[0]) << 8) | lbuf[1]);
+            std::vector<std::uint8_t> req(len);
+            co_await asio::async_read(*sock, asio::buffer(req), asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                break;
+            }
+            veladns::parsed_query pq;
+            if (!veladns::parse_query(req, pq)) {
+                break;
+            }
+            std::vector<std::uint8_t> reply = veladns::build_empty_reply(pq, req, veladns::dns_rcode_noerror);
+            reply.resize(pq.question_end_);
+            reply[6] = 0;
+            reply[7] = 1;  // ANCOUNT=1
+            reply[10] = 0;
+            reply[11] = 0;  // ARCOUNT=0
+            reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 198, 18, 0, 42});
 
-        std::vector<std::uint8_t> framed;
-        framed.push_back(static_cast<std::uint8_t>((reply.size() >> 8) & 0xFFu));
-        framed.push_back(static_cast<std::uint8_t>(reply.size() & 0xFFu));
-        framed.insert(framed.end(), reply.begin(), reply.end());
-        co_await asio::async_write(sock, asio::buffer(framed), asio::redirect_error(asio::use_awaitable, ec));
+            std::vector<std::uint8_t> framed;
+            framed.push_back(static_cast<std::uint8_t>((reply.size() >> 8) & 0xFFu));
+            framed.push_back(static_cast<std::uint8_t>(reply.size() & 0xFFu));
+            framed.insert(framed.end(), reply.begin(), reply.end());
+            co_await asio::async_write(*sock, asio::buffer(framed), asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                break;
+            }
+        }
+        veladns::close_tcp_socket(*sock);
         co_return;
     }
 
@@ -201,12 +220,14 @@ private:
     asio::ip::tcp::acceptor acc_;
     std::uint16_t port_{0};
     std::atomic<bool> stopped_{false};
+    std::atomic<int> accept_count_{0};
+    std::vector<std::shared_ptr<asio::ip::tcp::socket>> active_{};
     std::thread thread_{};
 };
 
 }  // namespace
 
-VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) {
+VELADNS_TEST(single_thread_server_routing_admin_reload_and_tcp_reuse) {
     mock_mihomo_tcp mock_mihomo;
 
     veladns::config cfg;
@@ -214,7 +235,6 @@ VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) 
     cfg.main_port_ = pick_free_port();
     cfg.secure_port_ = pick_free_port();
     cfg.metrics_port_ = pick_free_port();
-    cfg.workers_ = 2;
     cfg.auto_enabled_ = true;
     cfg.auto_host_ = "127.0.0.1";
     cfg.auto_port_ = mock_mihomo.port();
@@ -225,30 +245,31 @@ VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) 
     ASSERT_TRUE(cn_cidrs->load_text("223.5.5.0/24\n", err));
     auto priv_domains = veladns::build_private_domains_matcher();
 
-    auto init_proxy = std::make_shared<veladns::domain_matcher>();
-    ASSERT_TRUE(init_proxy->add_rule("full:fakeip-first.test", err));
+    auto bundled_proxy = std::make_shared<veladns::domain_matcher>();
+    ASSERT_TRUE(bundled_proxy->add_rule("full:bundled-proxy.test", err));
+
+    auto init_user_proxy = std::make_shared<veladns::domain_matcher>();
+    ASSERT_TRUE(init_user_proxy->add_rule("full:fakeip-first.test", err));
     auto init_rules = std::make_shared<veladns::rule_snapshot>();
     init_rules->direct_domains_ = std::make_shared<veladns::domain_matcher>();
-    init_rules->proxy_domains_ = init_proxy;
+    init_rules->user_proxy_domains_ = init_user_proxy;
 
     veladns::logger log(veladns::log_level::error);
-    veladns::metrics_registry metrics(2, true);
-    asio::io_context coord_io(1);
-    veladns::rule_publisher pub(coord_io, "direct.txt", "proxy.txt", {}, 2, log);
+    veladns::metrics_registry metrics(true);
+    asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
-    std::vector<std::unique_ptr<veladns::dns_worker>> workers;
-    veladns::worker_group group;
-    for (std::size_t i = 0; i < 2; ++i) {
-        auto w = std::make_unique<veladns::dns_worker>(
-            cfg, cn_cidrs, priv_domains, init_rules, pub.mailbox(i), metrics.worker(i), metrics, log, false);
-        group.add(*w);
-        workers.push_back(std::move(w));
-    }
+    veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
+    ASSERT_TRUE(router.init(err));
 
-    ASSERT_TRUE(group.start());
-    ASSERT_TRUE(group.serve());
+    veladns::dns_server server(io, cfg, router, metrics, log);
+    ASSERT_TRUE(server.bind(err));
+    server.serve();
 
-    // 1. Admin HTTP served by homogeneous workers on :metrics_port_.
+    std::thread reactor_thread([&]() {
+        io.run();
+    });
+
+    // 1. Admin HTTP on :metrics_port_.
     const std::string ready = http_get(cfg.metrics_port_, "/readyz");
     ASSERT_TRUE(ready.find("HTTP/1.1 200 OK\r\n") == 0);
     ASSERT_TRUE(ready.find("\r\n\r\nok\n") != std::string::npos);
@@ -288,9 +309,9 @@ VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) 
         ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
     }
 
-    // 3. Proxy domain routes directly to mock Mihomo (198.18.0.42).
-    {
-        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(6, "fakeip-first.test", veladns::dns_type_a));
+    // 3. Both user and bundled proxy domains route directly to mock Mihomo (198.18.0.42).
+    for (const char* domain : {"fakeip-first.test", "bundled-proxy.test"}) {
+        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(6, domain, veladns::dns_type_a));
         veladns::response_info info;
         ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
         ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
@@ -298,16 +319,24 @@ VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) 
         ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
     }
 
-    // 4. Lock-free rule_mailbox hot-reload across ALL homogeneous workers.
-    auto next_proxy = std::make_shared<veladns::domain_matcher>();
-    ASSERT_TRUE(next_proxy->add_rule("full:fakeip-first.test", err));
-    ASSERT_TRUE(next_proxy->add_rule("full:hot-reload.test", err));
+    // 4. Direct rule snapshot hot-reload (user rules only; bundled proxy rules remain intact).
+    auto next_user_proxy = std::make_shared<veladns::domain_matcher>();
+    ASSERT_TRUE(next_user_proxy->add_rule("full:fakeip-first.test", err));
+    ASSERT_TRUE(next_user_proxy->add_rule("full:hot-reload.test", err));
     auto next_rules = std::make_shared<veladns::rule_snapshot>();
     next_rules->direct_domains_ = init_rules->direct_domains_;
-    next_rules->proxy_domains_ = next_proxy;
-    pub.publish(next_rules);
+    next_rules->user_proxy_domains_ = next_user_proxy;
 
-    for (int i = 0; i < 6; ++i) {
+    std::atomic<bool> updated{false};
+    asio::post(io, [&]() {
+        router.update_rules(next_rules);
+        updated.store(true);
+    });
+    while (!updated.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    for (int i = 0; i < 5; ++i) {
         auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(static_cast<std::uint16_t>(10 + i), "hot-reload.test", veladns::dns_type_a));
         veladns::response_info info;
         ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
@@ -316,10 +345,12 @@ VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) 
         ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
     }
 
-    // 5. Prometheus metrics reflect queries across homogeneous workers.
+    // Verify persistent TCP connection reuse across all 7 Mihomo queries (single TCP connection).
+    ASSERT_EQ(mock_mihomo.accept_count(), 1);
+
+    // 5. Prometheus metrics reflect queries.
     const std::string prom = http_get(cfg.metrics_port_, "/metrics");
     ASSERT_TRUE(prom.find("HTTP/1.1 200 OK\r\n") == 0);
-    ASSERT_TRUE(prom.find("veladns_workers_total 2\n") != std::string::npos);
     ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"proxy\"} 7\n") != std::string::npos);
 
     // 6. Keep an idle TCP client open to verify direct-disconnect shutdown completes immediately.
@@ -332,48 +363,48 @@ VELADNS_TEST(homogeneous_workers_so_reuseport_routing_admin_and_mailbox_reload) 
     ASSERT_EQ(::connect(idle_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
 
     const auto stop_begin = std::chrono::steady_clock::now();
-    group.request_stop();
-    group.join();
+    asio::post(io, [&]() {
+        server.stop();
+    });
+    reactor_thread.join();
     const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stop_begin).count();
     ::close(idle_fd);
     ASSERT_TRUE(stop_ms < 2000);
 }
 
-VELADNS_TEST(homogeneous_workers_proxy_fail_closed_without_auto_forward) {
+VELADNS_TEST(server_proxy_fail_closed_without_auto_forward) {
     veladns::config cfg;
     cfg.listen_addr_ = "127.0.0.1";
     cfg.main_port_ = pick_free_port();
     cfg.secure_port_ = pick_free_port();
     cfg.metrics_port_ = pick_free_port();
-    cfg.workers_ = 2;
     cfg.auto_enabled_ = false;
     cfg.level_ = veladns::log_level::error;
 
     auto cn_cidrs = std::make_shared<veladns::cidr_set>();
     auto priv_domains = veladns::build_private_domains_matcher();
-    auto init_proxy = std::make_shared<veladns::domain_matcher>();
+    auto bundled_proxy = std::make_shared<veladns::domain_matcher>();
+    auto init_user_proxy = std::make_shared<veladns::domain_matcher>();
     std::string err;
-    ASSERT_TRUE(init_proxy->add_rule("full:blocked-proxy.test", err));
+    ASSERT_TRUE(init_user_proxy->add_rule("full:blocked-proxy.test", err));
     auto init_rules = std::make_shared<veladns::rule_snapshot>();
     init_rules->direct_domains_ = std::make_shared<veladns::domain_matcher>();
-    init_rules->proxy_domains_ = init_proxy;
+    init_rules->user_proxy_domains_ = init_user_proxy;
 
     veladns::logger log(veladns::log_level::error);
-    veladns::metrics_registry metrics(2, false);
-    asio::io_context coord_io(1);
-    veladns::rule_publisher pub(coord_io, "direct.txt", "proxy.txt", {}, 2, log);
+    veladns::metrics_registry metrics(false);
+    asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
-    std::vector<std::unique_ptr<veladns::dns_worker>> workers;
-    veladns::worker_group group;
-    for (std::size_t i = 0; i < 2; ++i) {
-        auto w = std::make_unique<veladns::dns_worker>(
-            cfg, cn_cidrs, priv_domains, init_rules, pub.mailbox(i), metrics.worker(i), metrics, log, false);
-        group.add(*w);
-        workers.push_back(std::move(w));
-    }
+    veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
+    ASSERT_TRUE(router.init(err));
 
-    ASSERT_TRUE(group.start());
-    ASSERT_TRUE(group.serve());
+    veladns::dns_server server(io, cfg, router, metrics, log);
+    ASSERT_TRUE(server.bind(err));
+    server.serve();
+
+    std::thread reactor_thread([&]() {
+        io.run();
+    });
 
     auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(77, "blocked-proxy.test", veladns::dns_type_a));
     veladns::response_info info;
@@ -384,48 +415,75 @@ VELADNS_TEST(homogeneous_workers_proxy_fail_closed_without_auto_forward) {
     const std::string prom = http_get(cfg.metrics_port_, "/metrics");
     ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"proxy_unavailable\"} 1\n") != std::string::npos);
 
-    group.request_stop();
-    group.join();
+    asio::post(io, [&]() {
+        server.stop();
+    });
+    reactor_thread.join();
 }
 
-VELADNS_TEST(worker_group_startup_failure_cleans_up) {
+VELADNS_TEST(server_bind_failure_reports_error) {
     veladns::config cfg;
     cfg.listen_addr_ = "not-an-ip-address";
     cfg.main_port_ = pick_free_port();
     cfg.secure_port_ = pick_free_port();
     cfg.metrics_port_ = pick_free_port();
-    cfg.workers_ = 2;
     cfg.level_ = veladns::log_level::error;
 
     auto cn_cidrs = std::make_shared<veladns::cidr_set>();
     auto priv_domains = veladns::build_private_domains_matcher();
+    auto bundled_proxy = std::make_shared<veladns::domain_matcher>();
     auto init_rules = std::make_shared<veladns::rule_snapshot>();
     veladns::logger log(veladns::log_level::error);
-    veladns::metrics_registry metrics(2, false);
-    asio::io_context coord_io(1);
-    veladns::rule_publisher pub(coord_io, "direct.txt", "proxy.txt", {}, 2, log);
+    veladns::metrics_registry metrics(false);
+    asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
 
-    std::vector<std::unique_ptr<veladns::dns_worker>> workers;
-    veladns::worker_group group;
-    for (std::size_t i = 0; i < 2; ++i) {
-        auto w = std::make_unique<veladns::dns_worker>(
-            cfg, cn_cidrs, priv_domains, init_rules, pub.mailbox(i), metrics.worker(i), metrics, log, false);
-        group.add(*w);
-        workers.push_back(std::move(w));
+    veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
+    veladns::dns_server server(io, cfg, router, metrics, log);
+    std::string err;
+    ASSERT_FALSE(server.bind(err));
+    ASSERT_FALSE(err.empty());
+}
+
+VELADNS_TEST(tcp_dns_client_pipelined_concurrent_reuse) {
+    mock_mihomo_tcp mock_mihomo;
+
+    asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
+    veladns::tcp_dns_client client(io, "127.0.0.1", mock_mihomo.port());
+
+    constexpr int count = 8;
+    int ok_count = 0;
+    std::array<std::uint16_t, count> returned_ids{};
+
+    for (int i = 0; i < count; ++i) {
+        asio::co_spawn(
+            io,
+            [&, i]() -> asio::awaitable<void> {
+            const std::uint16_t orig_id = static_cast<std::uint16_t>(0x1000 + i);
+            auto q = veladns::build_query_packet(orig_id, "pipe.test", veladns::dns_type_a);
+            auto r = co_await client.async_exchange(std::move(q), std::chrono::milliseconds(2000));
+            if (r.ok_ && r.response_.size() >= 12) {
+                ok_count++;
+                returned_ids[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>((static_cast<std::uint16_t>(r.response_[0]) << 8) | r.response_[1]);
+            }
+            if (ok_count == count) {
+                client.stop();
+            }
+            co_return;
+        },
+            asio::detached);
     }
 
-    bool threw = false;
-    try {
-        (void)group.start();
-    } catch (const std::exception&) {
-        threw = true;
+    io.run();
+
+    ASSERT_EQ(ok_count, count);
+    ASSERT_EQ(mock_mihomo.accept_count(), 1);
+    for (int i = 0; i < count; ++i) {
+        ASSERT_EQ(returned_ids[static_cast<std::size_t>(i)], static_cast<std::uint16_t>(0x1000 + i));
     }
-    ASSERT_TRUE(threw);
-    group.join();
 }
 
 VELADNS_TEST(unbound_client_async_resolve_and_timeout_cancel) {
-    // Local loopback UDP mock DNS server answering example.test -> 93.184.216.34 and dropping slow.test.
+    // Local loopback UDP mock DNS server answering example.com -> 93.184.216.34 and dropping slow.example.net.
     asio::io_context srv_io(1);
     asio::ip::udp::socket udp(srv_io, asio::ip::udp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0));
     const std::uint16_t port = udp.local_endpoint().port();

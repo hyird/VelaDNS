@@ -56,13 +56,20 @@ VELADNS_TEST(rule_sanitization_and_managed_restore) {
         ofs << "full:valid.test\nfull:bad domain\n";
     }
 
-    veladns::managed_rule_file managed(path, {});
+    veladns::managed_rule_file managed(path);
     std::shared_ptr<const veladns::domain_matcher> matcher;
     std::size_t accepted = 0;
     bool unchanged = false;
     ASSERT_TRUE(managed.reload(matcher, stats, accepted, unchanged, err));
     ASSERT_EQ(accepted, static_cast<std::size_t>(1));
+    ASSERT_FALSE(unchanged);
     ASSERT_TRUE(matcher && matcher->match("valid.test"));
+
+    // Reloading unchanged sanitized content short-circuits without rebuilding matcher.
+    std::shared_ptr<const veladns::domain_matcher> matcher_same;
+    ASSERT_TRUE(managed.reload(matcher_same, stats, accepted, unchanged, err));
+    ASSERT_TRUE(unchanged);
+    ASSERT_TRUE(matcher_same == nullptr);
 
     // Corrupt with all-invalid rules -> must restore previous valid file.
     {
@@ -72,6 +79,7 @@ VELADNS_TEST(rule_sanitization_and_managed_restore) {
     std::shared_ptr<const veladns::domain_matcher> matcher2;
     ASSERT_TRUE(managed.reload(matcher2, stats, accepted, unchanged, err));
     ASSERT_TRUE(unchanged);
+    ASSERT_TRUE(matcher2 == nullptr);
     {
         std::ifstream ifs(path);
         std::ostringstream oss;

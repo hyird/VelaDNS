@@ -2,26 +2,28 @@
 
 [English](README.md) | 简体中文
 
-VelaDNS 是一个纯 C++20 单进程、同构 Share-Nothing 架构的故障关闭型分流 DNS 容器，面向 RouterOS、Mihomo 与 Linux 容器宿主机设计。
+VelaDNS 是一个纯 C++20 单进程、单事件循环（Single-Reactor）架构的故障关闭型分流 DNS 容器，面向 RouterOS、Mihomo 与 Linux 容器宿主机设计。
 
 ## 架构特点
 
-- **100% 同构 Share-Nothing Worker**：每个 Worker 线程独占一个单所有者 standalone Asio `io_context`（`ASIO_CONCURRENCY_HINT_UNSAFE_IO`），全部 Worker 通过 `SO_REUSEPORT` 同构监听 `:53`（UDP/TCP）、`:5304`（UDP/TCP）与 `:5308`（HTTP），不存在特殊 Worker。
-- **进程内 `libunbound` + C++20 协程**：每个 Worker 内置独立的 DNSSEC 验证型（`validator iterator`）与明文递归分类（`iterator`）`libunbound` 上下文，经 `ub_fd()` 与 `ub_resolve_async()` 直接接入 Asio 事件循环。
-- **分层交错对冲 HTTP/2 DoH 网桥**：每个 Worker 拥有独立回环 DoH 网桥与 `libcurl` `curl_multi`（HTTP/2 多路复用），支持严格信任层级、层内交错对冲、指数退避以及不阻塞正常查询的后台异步半开探测。
-- **无锁规则热更新**：协调线程通过 Linux `inotify`（200 ms 防抖）监控 `/data/direct.txt` 与 `/data/proxy.txt`，在 Worker 线程外完成净化与不可变匹配器编译，并以 Prepare-Commit 方式原子投递到各 Worker 缓存行对齐的无锁邮箱。
+- **单事件循环（Single-Reactor）零锁架构**：主线程运行单一 standalone Asio `io_context`（`ASIO_CONCURRENCY_HINT_UNSAFE_IO`），统一驱动 `:53`（UDP/TCP）、`:5304`（UDP/TCP）、`:5308`（HTTP）、DoH 网桥、`inotify` 规则热更新与信号处理，避免多 Worker 缓存/熔断/连接碎片化，内置背压限流保护。
+- **进程内 `libunbound` + Singleflight + 后台预取**：内置 DNSSEC 验证型（`validator iterator`）与明文递归分类型（`iterator`）`libunbound` 上下文，经 `ub_fd()` 接入 Asio 事件循环；配合 TTL 感知 LRU 缓存（剩余 10% TTL 后台预取）与冷查询 Singleflight 合并。
+- **分层交错对冲 HTTP/2 DoH 网桥**：回环 DoH 网桥基于 `libcurl` `curl_multi` 复用 HTTP/2 连接，支持严格信任层级、层内交错对冲、指数退避与后台异步半开探测。
+- **持久化 TCP 复用转发**：Mihomo `AUTO_FORWARD` 与 DoH Bootstrap 采用 RFC 7766 TCP Pipelining 长连接复用（按 DNS Transaction ID 多路复用，断线自动重连）。
+- **轻量规则热更新与紧凑 Trie**：内置 `proxy.txt` 与用户 `/data/proxy.txt` 解耦（只读内置规则启动加载一次），域名后缀使用扁平化 Arena + 排序向量 Trie；`/data/direct.txt` 与 `/data/proxy.txt` 经 `inotify`（200 ms 防抖）原地热加载，内容未变时短路跳过重建。
 - **零运行期写盘**：DNSSEC 信任锚直接从 `/usr/share/dnssec-root/trusted-key.key` 只读加载进内存，无需任何子进程配置文件或可写运行时目录。
 
 ```mermaid
 flowchart LR
-    client["客户端 (:53 UDP/TCP)"] --> worker["同构 Share-Nothing Worker (SO_REUSEPORT)"]
-    mihomo_real["Mihomo 真实 DNS (:5304 UDP/TCP)"] --> worker
-    prom["指标 / 健康检查 (:5308 HTTP)"] --> worker
-    worker --> rules["零分配规则快照 (direct / proxy)"]
-    worker --> rec["私有 libunbound (递归 CN 分类)"]
-    worker --> sec["私有 libunbound (DNSSEC 验证) + LRU 缓存"]
-    sec --> doh["私有回环 DoH 网桥 (libcurl HTTP/2)"]
-    worker --> af["可选 Mihomo TCP 转发 + 熔断器"]
+    client["客户端 (:53 UDP/TCP)"] --> server["单线程 Asio 服务器 (背压限流)"]
+    mihomo_real["Mihomo 真实 DNS (:5304 UDP/TCP)"] --> server
+    prom["指标 / 健康检查 (:5308 HTTP)"] --> server
+    server --> router["DNS 路由引擎 (dns_router)"]
+    router --> rules["紧凑 Trie 规则 (内置只读 + 用户热更)"]
+    router --> rec["libunbound (明文递归 CN 分类)"]
+    router --> sec["libunbound (DNSSEC 验证) + LRU 预取 + Singleflight"]
+    sec --> doh["回环 DoH 网桥 (libcurl HTTP/2)"]
+    router --> af["可选 Mihomo 持久 TCP Pipelining 转发 + 熔断器"]
 ```
 
 ## 请求流程
@@ -74,7 +76,6 @@ docker run -d \
 | --- | --- | --- |
 | `AUTO_FORWARD` | `no` | `no` 或 Mihomo TCP DNS `host[:port]`（默认端口 `53`） |
 | `LOG_LEVEL` | `warn` | `debug`、`info`、`warn` 或 `error` |
-| `VELADNS_WORKERS` | `clamp(cpus, 1, 4)` | 同构 Share-Nothing Worker 数量（`1`–`32`） |
 
 ### DoH 信任层级与交错对冲
 
@@ -102,7 +103,7 @@ docker exec veladns /usr/local/bin/veladns healthcheck
 - `veladns_queries_total`、`veladns_query_errors_total`、`veladns_query_canceled_total`、`veladns_queries_in_flight`、`veladns_query_duration_milliseconds_*`
 - `veladns_decisions_total`
 - `veladns_circuit_*`
-- `veladns_component_up`、`veladns_workers_total`
+- `veladns_component_up`
 - `veladns_doh_upstream_*`
 
 ## 自定义规则

@@ -2,8 +2,10 @@
 
 #include <chrono>
 #include <cstdint>
-#include <span>
+#include <deque>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <asio.hpp>
@@ -25,13 +27,18 @@ struct tcp_dns_result final {
     std::vector<std::uint8_t> response_{};
 };
 
-// Worker-local asynchronous TCP DNS client (RFC 1035 2-byte length prefix).
-// Used for AUTO_FORWARD (Mihomo) queries and DoH provider bootstrap lookups.
+// Single-threaded persistent RFC 7766 TCP DNS client with Transaction ID pipelining,
+// serialized writes, automatic reconnect, and idle keepalive timeout.
 class tcp_dns_client final {
 public:
     tcp_dns_client(asio::io_context& io, std::string host, std::uint16_t port);
+    ~tcp_dns_client();
+
+    tcp_dns_client(const tcp_dns_client&) = delete;
+    tcp_dns_client& operator=(const tcp_dns_client&) = delete;
 
     [[nodiscard]] asio::awaitable<tcp_dns_result> async_exchange(std::vector<std::uint8_t> query, std::chrono::milliseconds timeout);
+    void stop() noexcept;
 
     [[nodiscard]] const std::string& host() const noexcept {
         return host_;
@@ -42,9 +49,44 @@ public:
     }
 
 private:
+    enum class conn_state : std::uint8_t {
+        disconnected = 0,
+        connecting = 1,
+        connected = 2,
+    };
+
+    struct pending_request final {
+        bool done_{false};
+        tcp_dns_result result_{};
+        asio::steady_timer wakeup_;
+
+        explicit pending_request(asio::io_context& io) :
+            wakeup_(io) {}
+    };
+
+    [[nodiscard]] std::uint16_t allocate_wire_id() noexcept;
+    void arm_idle_timer();
+    void cancel_idle_timer() noexcept;
+    void fail_connection(const std::string& reason, bool canceled) noexcept;
+    asio::awaitable<void> connect_and_read_loop();
+    asio::awaitable<void> write_loop();
+
     asio::io_context& io_;
     std::string host_{};
     std::uint16_t port_{53};
+
+    conn_state state_{conn_state::disconnected};
+    bool writing_{false};
+    bool stopping_{false};
+    std::uint16_t next_id_{1};
+
+    asio::ip::tcp::socket socket_;
+    asio::ip::tcp::resolver resolver_;
+    asio::steady_timer idle_timer_;
+
+    std::unordered_map<std::uint16_t, std::shared_ptr<pending_request>> in_flight_{};
+    std::deque<std::vector<std::uint8_t>> write_queue_{};
+    std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 }  // namespace veladns

@@ -29,20 +29,17 @@ VELADNS_TEST(http_admin_parser_rfc_checks) {
 }
 
 VELADNS_TEST(http_admin_dispatch_endpoints) {
-    veladns::metrics_registry reg(2, true);
-    for (std::size_t i = 0; i < 2; ++i) {
-        reg.worker(i).doh_bridge_up_.store(true);
-        reg.worker(i).unbound_secure_up_.store(true);
-        reg.worker(i).unbound_recursive_up_.store(true);
-    }
-    reg.worker(0).inc_decision(veladns::decision_kind::direct);
-    reg.worker(1).inc_decision(veladns::decision_kind::direct);
+    veladns::metrics_registry reg(true);
+    reg.doh_bridge_up_ = true;
+    reg.unbound_secure_up_ = true;
+    reg.unbound_recursive_up_ = true;
+    reg.inc_decision(veladns::decision_kind::direct);
+    reg.inc_decision(veladns::decision_kind::direct);
 
     veladns::http_request_head req{"GET", "/metrics", "/metrics"};
     const std::string prom = veladns::dispatch_admin_http(req, reg);
     ASSERT_TRUE(prom.find("HTTP/1.1 200 OK\r\n") == 0);
     ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"direct\"} 2\n") != std::string::npos);
-    ASSERT_TRUE(prom.find("veladns_workers_total 2\n") != std::string::npos);
 
     req = {"GET", "/readyz", "/readyz"};
     const std::string ready = veladns::dispatch_admin_http(req, reg);

@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <thread>
 #include <utility>
 
 namespace veladns {
@@ -29,14 +28,6 @@ bool is_safe_host(const std::string& host) noexcept {
         }
     }
     return true;
-}
-
-int default_worker_count() noexcept {
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0) {
-        return 1;
-    }
-    return static_cast<int>(std::clamp(hw, 1u, 4u));
 }
 
 bool parse_strict_port(const std::string& text, std::uint16_t& out, const char* label, std::string& error) {
@@ -153,28 +144,6 @@ bool load_config_from_env(config& out, std::string& error) {
             return false;
         }
         cfg.auto_enabled_ = true;
-    }
-
-    cfg.workers_ = default_worker_count();
-    if (const char* w = std::getenv("VELADNS_WORKERS"); w != nullptr && w[0] != '\0') {
-        const std::string w_str(w);
-        for (unsigned char ch : w_str) {
-            if (!std::isdigit(ch)) {
-                error = "VELADNS_WORKERS must be an integer";
-                return false;
-            }
-        }
-        try {
-            const int parsed = std::stoi(w_str);
-            if (parsed < 1 || parsed > 32) {
-                error = "VELADNS_WORKERS must be between 1 and 32";
-                return false;
-            }
-            cfg.workers_ = parsed;
-        } catch (...) {
-            error = "VELADNS_WORKERS must be an integer";
-            return false;
-        }
     }
 
     cfg.data_dir_ = env_or("VELADNS_DATA_DIR", "/data");

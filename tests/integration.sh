@@ -278,9 +278,6 @@ fi
 if docker run --rm -e 'LOG_LEVEL=verbose' "$image" >/dev/null 2>&1; then
   fail "invalid LOG_LEVEL was accepted"
 fi
-if docker run --rm -e 'VELADNS_WORKERS=0' "$image" >/dev/null 2>&1; then
-  fail "invalid VELADNS_WORKERS was accepted"
-fi
 
 # Verify clean PID 1 SIGTERM handling (exit 0 without tini).
 docker stop -t 10 "$dns_name" >/dev/null

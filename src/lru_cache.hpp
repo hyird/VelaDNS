@@ -15,7 +15,7 @@
 
 namespace veladns {
 
-// Worker-local, lock-free TTL-aware LRU DNS cache.
+// Single-threaded, lock-free TTL-aware LRU DNS cache with 10%-remaining TTL prefetch signal.
 class dns_lru_cache final {
 public:
     using clock_type = std::chrono::steady_clock;
@@ -38,10 +38,14 @@ public:
         }
     };
 
-    explicit dns_lru_cache(std::size_t capacity = 2048) noexcept :
+    explicit dns_lru_cache(std::size_t capacity = 8192) noexcept :
         capacity_(capacity) {}
 
-    [[nodiscard]] std::optional<std::vector<std::uint8_t>> get(const key& k, clock_type::time_point now = clock_type::now()) {
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> get_with_prefetch(
+        const key& k,
+        bool& needs_prefetch,
+        clock_type::time_point now = clock_type::now()) {
+        needs_prefetch = false;
         auto it = index_.find(k);
         if (it == index_.end()) {
             return std::nullopt;
@@ -53,12 +57,25 @@ public:
             return std::nullopt;
         }
         lru_.splice(lru_.begin(), lru_, list_it);
+
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - list_it->stored_at_).count();
+        const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(list_it->expires_at_ - now).count();
+        if (!list_it->prefetched_ && list_it->original_ttl_ >= 10 &&
+            remaining <= static_cast<std::int64_t>(list_it->original_ttl_ / 10)) {
+            list_it->prefetched_ = true;
+            needs_prefetch = true;
+        }
+
         std::vector<std::uint8_t> pkt = list_it->packet_;
         if (elapsed > 0) {
             decrement_ttl(pkt, static_cast<std::uint32_t>(elapsed));
         }
         return pkt;
+    }
+
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> get(const key& k, clock_type::time_point now = clock_type::now()) {
+        bool ignored = false;
+        return get_with_prefetch(k, ignored, now);
     }
 
     void put(const key& k, std::vector<std::uint8_t> packet, std::uint32_t ttl_seconds, clock_type::time_point now = clock_type::now()) {
@@ -71,6 +88,8 @@ public:
             list_it->packet_ = std::move(packet);
             list_it->stored_at_ = now;
             list_it->expires_at_ = expires_at;
+            list_it->original_ttl_ = ttl_seconds;
+            list_it->prefetched_ = false;
             lru_.splice(lru_.begin(), lru_, list_it);
             return;
         }
@@ -79,7 +98,7 @@ public:
             index_.erase(back.key_);
             lru_.pop_back();
         }
-        lru_.push_front(entry{k, std::move(packet), now, expires_at});
+        lru_.push_front(entry{k, std::move(packet), now, expires_at, ttl_seconds, false});
         index_[k] = lru_.begin();
     }
 
@@ -98,6 +117,8 @@ private:
         std::vector<std::uint8_t> packet_{};
         clock_type::time_point stored_at_{};
         clock_type::time_point expires_at_{};
+        std::uint32_t original_ttl_{0};
+        bool prefetched_{false};
     };
 
     std::size_t capacity_{0};

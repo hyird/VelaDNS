@@ -70,7 +70,8 @@ add_library(veladns_core STATIC
     src/curl_multi_asio.cpp
     src/tcp_dns_client.cpp
     src/doh_bridge.cpp
-    src/worker.cpp
+    src/dns_router.cpp
+    src/dns_server.cpp
     src/healthcheck.cpp
 )
 

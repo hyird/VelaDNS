@@ -91,43 +91,60 @@ bool is_valid_utf8(std::string_view s) noexcept {
 
 }  // namespace
 
+domain_matcher::domain_matcher() {
+    trie_nodes_.emplace_back();
+}
+
 void domain_matcher::insert_domain(std::string_view domain) {
-    trie_node* node = &domain_root_;
+    std::uint32_t node_idx = 0;
     std::size_t end = domain.size();
     while (end > 0) {
         const std::size_t dot = domain.rfind('.', end - 1);
         const std::size_t start = (dot == std::string_view::npos) ? 0 : dot + 1;
         const std::string_view label = domain.substr(start, end - start);
-        auto it = node->children_.find(label);
-        if (it == node->children_.end()) {
-            auto inserted = node->children_.emplace(std::string(label), std::make_unique<trie_node>());
-            it = inserted.first;
+
+        auto& children = trie_nodes_[node_idx].children_;
+        auto it = std::lower_bound(children.begin(), children.end(), label, [](const trie_edge& edge, std::string_view key) {
+            return edge.label_ < key;
+        });
+        if (it != children.end() && it->label_ == label) {
+            node_idx = it->child_;
+        } else {
+            const std::uint32_t next_idx = static_cast<std::uint32_t>(trie_nodes_.size());
+            const std::ptrdiff_t insert_pos = it - children.begin();
+            trie_nodes_.emplace_back();
+            auto& refreshed = trie_nodes_[node_idx].children_;
+            refreshed.insert(refreshed.begin() + insert_pos, trie_edge{std::string(label), next_idx});
+            node_idx = next_idx;
         }
-        node = it->second.get();
         if (dot == std::string_view::npos) {
             break;
         }
         end = dot;
     }
-    node->terminal_ = true;
+    trie_nodes_[node_idx].terminal_ = true;
 }
 
 bool domain_matcher::match_domain_trie(std::string_view domain) const noexcept {
-    if (domain_root_.children_.empty()) {
+    if (trie_nodes_.empty() || trie_nodes_[0].children_.empty()) {
         return false;
     }
-    const trie_node* node = &domain_root_;
+    std::uint32_t node_idx = 0;
     std::size_t end = domain.size();
     while (end > 0) {
         const std::size_t dot = domain.rfind('.', end - 1);
         const std::size_t start = (dot == std::string_view::npos) ? 0 : dot + 1;
         const std::string_view label = domain.substr(start, end - start);
-        auto it = node->children_.find(label);
-        if (it == node->children_.end()) {
+
+        const auto& children = trie_nodes_[node_idx].children_;
+        const auto it = std::lower_bound(children.begin(), children.end(), label, [](const trie_edge& edge, std::string_view key) {
+            return edge.label_ < key;
+        });
+        if (it == children.end() || it->label_ != label) {
             return false;
         }
-        node = it->second.get();
-        if (node->terminal_) {
+        node_idx = it->child_;
+        if (trie_nodes_[node_idx].terminal_) {
             return true;
         }
         if (dot == std::string_view::npos) {
@@ -230,7 +247,7 @@ bool domain_matcher::match(std::string_view normalized_qname) const {
 }
 
 bool domain_matcher::empty() const noexcept {
-    return full_matches_.empty() && domain_root_.children_.empty() && keywords_.empty() && regexps_.empty();
+    return full_matches_.empty() && (trie_nodes_.empty() || trie_nodes_[0].children_.empty()) && keywords_.empty() && regexps_.empty();
 }
 
 bool normalize_domain_pattern(std::string_view raw, std::string& out_domain, std::string& error) {
@@ -428,19 +445,13 @@ bool write_file_atomic(const std::string& path, std::string_view data, std::stri
     return true;
 }
 
-managed_rule_file::managed_rule_file(std::string path, std::vector<std::string> includes) :
-    path_(std::filesystem::absolute(path).lexically_normal().string()),
-    includes_(std::move(includes)) {}
+managed_rule_file::managed_rule_file(std::string path) :
+    path_(std::filesystem::absolute(path).lexically_normal().string()) {}
 
-std::shared_ptr<const domain_matcher> managed_rule_file::build_matcher(const std::vector<std::string>& rules, std::string& error) const {
+std::shared_ptr<const domain_matcher> managed_rule_file::build_matcher(const std::vector<std::string>& rules, std::string& error) {
     auto matcher = std::make_shared<domain_matcher>();
     for (const auto& rule : rules) {
         if (!matcher->add_rule(rule, error)) {
-            return nullptr;
-        }
-    }
-    for (const auto& inc : includes_) {
-        if (!matcher->load_bundled_file(inc, error)) {
             return nullptr;
         }
     }
@@ -472,6 +483,7 @@ bool managed_rule_file::restore_or_clear(const std::string& cause, std::shared_p
 }
 
 bool managed_rule_file::reload(std::shared_ptr<const domain_matcher>& out_matcher, rule_stats& out_stats, std::size_t& out_accepted, bool& out_unchanged, std::string& error) {
+    out_matcher.reset();
     out_stats = rule_stats{};
     out_accepted = 0;
     out_unchanged = false;
@@ -504,10 +516,6 @@ bool managed_rule_file::reload(std::shared_ptr<const domain_matcher>& out_matche
         return true;
     }
 
-    auto matcher = build_matcher(rules, error);
-    if (!matcher) {
-        return false;
-    }
     if (raw != cleaned) {
         std::string werr;
         if (!write_file_atomic(path_, cleaned, werr)) {
@@ -516,7 +524,18 @@ bool managed_rule_file::reload(std::shared_ptr<const domain_matcher>& out_matche
         }
     }
 
-    out_unchanged = loaded_ && (last_good_ == cleaned);
+    // Short-circuit BEFORE rebuilding the matcher when sanitized content has not changed.
+    if (loaded_ && last_good_ == cleaned) {
+        out_unchanged = true;
+        out_accepted = rules.size();
+        return true;
+    }
+
+    auto matcher = build_matcher(rules, error);
+    if (!matcher) {
+        return false;
+    }
+
     last_good_ = std::move(cleaned);
     loaded_ = true;
     out_accepted = rules.size();

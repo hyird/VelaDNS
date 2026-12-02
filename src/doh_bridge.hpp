@@ -116,11 +116,11 @@ private:
     std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
-// Worker-local loopback UDP+TCP DNS listener (127.0.0.1:<ephemeral>) serving the worker's
+// Single-threaded loopback UDP+TCP DNS listener (127.0.0.1:<ephemeral>) serving the
 // validating libunbound context over tiered, staggered-hedging HTTP/2 DoH.
 class doh_bridge final {
 public:
-    doh_bridge(asio::io_context& io, const config& cfg, worker_metrics& metrics, const logger& log);
+    doh_bridge(asio::io_context& io, const config& cfg, metrics_registry& metrics, const logger& log);
     ~doh_bridge();
 
     doh_bridge(const doh_bridge&) = delete;
@@ -148,7 +148,7 @@ private:
 
     asio::io_context& io_;
     config cfg_;
-    worker_metrics& metrics_;
+    metrics_registry& metrics_;
     const logger& log_;
 
     curl_multi_asio curl_;

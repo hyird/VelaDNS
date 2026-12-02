@@ -2,26 +2,28 @@
 
 English | [简体中文](README.zh-CN.md)
 
-VelaDNS is a single-process, C++20 Share-Nothing fail-closed split DNS server for RouterOS, Mihomo, and Linux container hosts.
+VelaDNS is a single-process, C++20 single-reactor fail-closed split DNS server for RouterOS, Mihomo, and Linux container hosts.
 
 ## Architecture
 
-- **Homogeneous Share-Nothing Workers**: Every worker thread owns one single-owner standalone Asio `io_context` (`ASIO_CONCURRENCY_HINT_UNSAFE_IO`) and binds `:53` (UDP/TCP), `:5304` (UDP/TCP), and `:5308` (HTTP) via `SO_REUSEPORT`. There are no special workers.
-- **In-Process `libunbound` + Asio Coroutines**: Each worker embeds private validating (`validator iterator`) and recursive (`iterator`) `libunbound` contexts bridged via `ub_fd()` and `ub_resolve_async()`.
-- **Tiered Staggered-Hedging HTTP/2 DoH Bridge**: Each worker runs a private loopback DoH bridge backed by `libcurl` `curl_multi` (HTTP/2 multiplexing) with strict trust tiers, staggered intra-tier hedging, exponential backoff, and non-blocking async half-open recovery probes.
-- **Lock-Free Rule Hot Reload**: The coordinator thread watches `/data/direct.txt` and `/data/proxy.txt` via Linux `inotify` (200 ms debounce), sanitizes and compiles immutable `domain_matcher` snapshots off worker threads, and publishes them atomically to every worker's cache-line-aligned mailbox.
+- **Single-Reactor Lock-Free Architecture**: One standalone Asio `io_context` (`ASIO_CONCURRENCY_HINT_UNSAFE_IO`) on the main thread drives `:53` (UDP/TCP), `:5304` (UDP/TCP), `:5308` (HTTP), the DoH bridge, `inotify` rule hot-reloading, and signals—eliminating cross-worker cache/circuit/connection fragmentation, with built-in in-flight backpressure.
+- **In-Process `libunbound` + Singleflight + Prefetch**: Embeds validating (`validator iterator`) and recursive (`iterator`) `libunbound` contexts bridged via `ub_fd()`, paired with a TTL-aware LRU cache (10%-remaining TTL background prefetch) and singleflight deduplication for concurrent cold lookups.
+- **Tiered Staggered-Hedging HTTP/2 DoH Bridge**: Loopback DoH bridge backed by `libcurl` `curl_multi` (HTTP/2 multiplexing) with strict trust tiers, staggered intra-tier hedging, exponential backoff, and non-blocking async half-open recovery probes.
+- **Persistent Pipelined TCP Forwarding**: Mihomo `AUTO_FORWARD` and DoH bootstrap use persistent RFC 7766 TCP connections with DNS Transaction ID pipelining and automatic reconnect.
+- **Split Rule Hot Reload & Compact Trie**: Bundled `proxy.txt` is loaded once at startup into an immutable arena-backed sorted-vector Trie; user `/data/direct.txt` and `/data/proxy.txt` hot-reload via Linux `inotify` (200 ms debounce) and short-circuit when unchanged.
 - **Zero Runtime Disk Writes**: DNSSEC trust anchors are read from `/usr/share/dnssec-root/trusted-key.key` in memory; only user-edited `/data/{direct,proxy}.txt` are touched when sanitized.
 
 ```mermaid
 flowchart LR
-    client["Client (:53 UDP/TCP)"] --> worker["Homogeneous Share-Nothing Worker (SO_REUSEPORT)"]
-    mihomo_real["Mihomo Real DNS (:5304 UDP/TCP)"] --> worker
-    prom["Metrics / Health (:5308 HTTP)"] --> worker
-    worker --> rules["Zero-Alloc Rule Snapshot (direct / proxy)"]
-    worker --> rec["Private libunbound (recursive CN classifier)"]
-    worker --> sec["Private libunbound (DNSSEC validator) + LRU Cache"]
-    sec --> doh["Private Loopback DoH Bridge (libcurl HTTP/2)"]
-    worker --> af["Optional Mihomo TCP Forwarder + Circuit Breaker"]
+    client["Client (:53 UDP/TCP)"] --> server["Single-Thread Asio Server (Backpressure)"]
+    mihomo_real["Mihomo Real DNS (:5304 UDP/TCP)"] --> server
+    prom["Metrics / Health (:5308 HTTP)"] --> server
+    server --> router["DNS Router (dns_router)"]
+    router --> rules["Compact Trie Rules (Bundled + User Hot-Reload)"]
+    router --> rec["libunbound (recursive CN classifier)"]
+    router --> sec["libunbound (DNSSEC validator) + LRU Prefetch + Singleflight"]
+    sec --> doh["Loopback DoH Bridge (libcurl HTTP/2)"]
+    router --> af["Optional Mihomo Persistent TCP Pipelining + Circuit Breaker"]
 ```
 
 ## Request Flow
@@ -74,7 +76,6 @@ See also [docker-compose.yml](docker-compose.yml) and [routeros/install.rsc](rou
 | --- | --- | --- |
 | `AUTO_FORWARD` | `no` | `no` or Mihomo TCP DNS `host[:port]` (default port `53`) |
 | `LOG_LEVEL` | `warn` | `debug`, `info`, `warn`, or `error` |
-| `VELADNS_WORKERS` | `clamp(cpus, 1, 4)` | Number of homogeneous Share-Nothing workers (`1`–`32`) |
 
 ### DoH Trust Tiers
 
@@ -102,7 +103,7 @@ Prometheus metric families exported at `http://127.0.0.1:5308/metrics`:
 - `veladns_queries_total`, `veladns_query_errors_total`, `veladns_query_canceled_total`, `veladns_queries_in_flight`, `veladns_query_duration_milliseconds_*`
 - `veladns_decisions_total`
 - `veladns_circuit_*`
-- `veladns_component_up`, `veladns_workers_total`
+- `veladns_component_up`
 - `veladns_doh_upstream_*`
 
 ## Custom Rules

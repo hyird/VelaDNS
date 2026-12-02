@@ -223,7 +223,7 @@ doh_upstream::doh_upstream(spec s, asio::io_context& io, curl_multi_asio& curl, 
     counters_(counters),
     log_(log) {
     if (counters_ != nullptr) {
-        counters_->registered_.store(true, std::memory_order_relaxed);
+        counters_->registered_ = true;
     }
 }
 
@@ -314,19 +314,19 @@ void doh_upstream::record_observation(bool success, bool backoff_skip, std::chro
     if (counters_ == nullptr) {
         return;
     }
-    counters_->requests_.fetch_add(1, std::memory_order_relaxed);
-    counters_->duration_us_.fetch_add(static_cast<std::uint64_t>(std::max<std::int64_t>(0, dur.count())), std::memory_order_relaxed);
+    counters_->requests_ += 1;
+    counters_->duration_us_ += static_cast<std::uint64_t>(std::max<std::int64_t>(0, dur.count()));
     const auto now_sys = std::chrono::system_clock::now();
     const auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(now_sys.time_since_epoch()).count();
 
     if (backoff_skip) {
-        counters_->backoff_skips_.fetch_add(1, std::memory_order_relaxed);
+        counters_->backoff_skips_ += 1;
     } else if (success) {
-        counters_->successes_.fetch_add(1, std::memory_order_relaxed);
-        counters_->last_success_unix_.store(now_sec, std::memory_order_relaxed);
+        counters_->successes_ += 1;
+        counters_->last_success_unix_ = now_sec;
     } else {
-        counters_->failures_.fetch_add(1, std::memory_order_relaxed);
-        counters_->last_failure_unix_.store(now_sec, std::memory_order_relaxed);
+        counters_->failures_ += 1;
+        counters_->last_failure_unix_ = now_sec;
     }
 
     std::int64_t retry_unix_ms = 0;
@@ -336,7 +336,7 @@ void doh_upstream::record_observation(bool success, bool backoff_skip, std::chro
             retry_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>((now_sys + std::chrono::duration_cast<std::chrono::milliseconds>(rem)).time_since_epoch()).count();
         }
     }
-    counters_->retry_at_unix_ms_.store(retry_unix_ms, std::memory_order_relaxed);
+    counters_->retry_at_unix_ms_ = retry_unix_ms;
 }
 
 asio::awaitable<std::string> doh_upstream::resolve_dial_ip() {
@@ -547,7 +547,7 @@ asio::awaitable<doh_exchange_result> doh_upstream::async_exchange(std::vector<st
     co_return out;
 }
 
-doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, worker_metrics& metrics, const logger& log) :
+doh_bridge::doh_bridge(asio::io_context& io, const config& cfg, metrics_registry& metrics, const logger& log) :
     io_(io),
     cfg_(cfg),
     metrics_(metrics),
@@ -666,7 +666,7 @@ bool doh_bridge::bind(std::string& error) {
 
     up_ = true;
     stopping_ = false;
-    metrics_.doh_bridge_up_.store(true, std::memory_order_relaxed);
+    metrics_.doh_bridge_up_ = true;
     return true;
 }
 
@@ -764,7 +764,7 @@ void doh_bridge::stop() noexcept {
     *alive_ = false;
     stopping_ = true;
     up_ = false;
-    metrics_.doh_bridge_up_.store(false, std::memory_order_relaxed);
+    metrics_.doh_bridge_up_ = false;
     startup_retry_timer_.cancel();
     std::error_code ec;
     udp_sock_.close(ec);
@@ -773,6 +773,9 @@ void doh_bridge::stop() noexcept {
         close_tcp_socket(*sock);
     }
     active_tcp_sockets_.clear();
+    if (bootstrap_client_) {
+        bootstrap_client_->stop();
+    }
     curl_.stop();
 }
 
