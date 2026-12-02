@@ -68,26 +68,51 @@ dns_router::~dns_router() {
     stop();
 }
 
-bool dns_router::init(std::string& error) {
-    if (cfg_.auto_enabled_) {
-        auto_forward_client_ = std::make_unique<tcp_dns_client>(io_, cfg_.auto_host_, cfg_.auto_port_);
-        circuit_breaker::options copts;
-        copts.name_ = "auto_forward";
-        circuit_breaker::hooks chooks;
-        chooks.on_state_ = [this](int st) {
-            metrics_.circuit_state_ = st;
-        };
-        chooks.on_backoff_ = [this](double sec) {
-            metrics_.circuit_backoff_ms_ = static_cast<std::int64_t>(sec * 1000.0);
-        };
-        chooks.on_failure_ = [this]() {
-            metrics_.circuit_failures_ += 1;
-        };
-        chooks.on_bypass_ = [this]() {
-            metrics_.circuit_bypass_ += 1;
-        };
-        auto_forward_circuit_ = std::make_unique<circuit_breaker>(std::move(copts), log_, std::move(chooks));
+void dns_router::init_auto_forward() {
+    if (!cfg_.auto_enabled_) {
+        return;
     }
+    auto_forward_client_ = std::make_unique<tcp_dns_client>(io_, cfg_.auto_host_, cfg_.auto_port_);
+    circuit_breaker::options copts;
+    copts.name_ = "auto_forward";
+    circuit_breaker::hooks chooks;
+    chooks.on_state_ = [this](int st) {
+        metrics_.circuit_state_ = st;
+    };
+    chooks.on_backoff_ = [this](double sec) {
+        metrics_.circuit_backoff_ms_ = static_cast<std::int64_t>(sec * 1000.0);
+    };
+    chooks.on_failure_ = [this]() {
+        metrics_.circuit_failures_ += 1;
+    };
+    chooks.on_bypass_ = [this]() {
+        metrics_.circuit_bypass_ += 1;
+    };
+    auto_forward_circuit_ = std::make_unique<circuit_breaker>(std::move(copts), log_, std::move(chooks));
+}
+
+bool dns_router::init_unbound(const unbound_options& sec_opts, const unbound_options& rec_opts, std::string& error) {
+    secure_unbound_ = std::make_unique<unbound_client>(io_, log_);
+    if (!secure_unbound_->init(sec_opts, error)) {
+        error = "secure unbound init: " + error;
+        return false;
+    }
+    metrics_.unbound_secure_up_ = true;
+
+    recursive_unbound_ = std::make_unique<unbound_client>(io_, log_);
+    std::string rec_err;
+    if (!recursive_unbound_->init(rec_opts, rec_err)) {
+        log_.warn("CN classification recursive unbound init failed; falling back to secure resolver (%s)", rec_err.c_str());
+        recursive_unbound_.reset();
+        metrics_.unbound_recursive_up_ = false;
+    } else {
+        metrics_.unbound_recursive_up_ = true;
+    }
+    return true;
+}
+
+bool dns_router::init(std::string& error) {
+    init_auto_forward();
 
     doh_bridge_ = std::make_unique<doh_bridge>(io_, cfg_, auto_forward_client_.get(), metrics_, log_);
     if (!doh_bridge_->bind(error)) {
@@ -99,7 +124,6 @@ bool dns_router::init(std::string& error) {
         log_.warn("DNSSEC trust anchor file not found; validator running without root key");
     }
 
-    secure_unbound_ = std::make_unique<unbound_client>(io_, log_);
     unbound_options sec_opts;
     sec_opts.validating_ = true;
     sec_opts.verbosity_ = cfg_.unbound_verbosity_;
@@ -108,28 +132,37 @@ bool dns_router::init(std::string& error) {
     sec_opts.msg_cache_mb_ = 4;
     sec_opts.rrset_cache_mb_ = 8;
     sec_opts.key_cache_mb_ = 2;
-    if (!secure_unbound_->init(sec_opts, error)) {
-        error = "secure unbound init: " + error;
-        return false;
-    }
-    metrics_.unbound_secure_up_ = true;
 
-    recursive_unbound_ = std::make_unique<unbound_client>(io_, log_);
     unbound_options rec_opts;
     rec_opts.validating_ = false;
     rec_opts.verbosity_ = cfg_.unbound_verbosity_;
     rec_opts.msg_cache_mb_ = 2;
     rec_opts.rrset_cache_mb_ = 4;
     rec_opts.key_cache_mb_ = 1;
-    std::string rec_err;
-    if (!recursive_unbound_->init(rec_opts, rec_err)) {
-        log_.warn("CN classification recursive unbound init failed; falling back to secure resolver (%s)", rec_err.c_str());
-        recursive_unbound_.reset();
-        metrics_.unbound_recursive_up_ = false;
-    } else {
-        metrics_.unbound_recursive_up_ = true;
-    }
-    return true;
+
+    return init_unbound(sec_opts, rec_opts, error);
+}
+
+bool dns_router::init_with_upstreams(std::uint16_t secure_forward_port, std::uint16_t recursive_forward_port, bool secure_validating, std::string& error) {
+    init_auto_forward();
+
+    unbound_options sec_opts;
+    sec_opts.validating_ = secure_validating;
+    sec_opts.verbosity_ = cfg_.unbound_verbosity_;
+    sec_opts.forward_port_ = secure_forward_port;
+    sec_opts.msg_cache_mb_ = 1;
+    sec_opts.rrset_cache_mb_ = 2;
+    sec_opts.key_cache_mb_ = 1;
+
+    unbound_options rec_opts;
+    rec_opts.validating_ = false;
+    rec_opts.verbosity_ = cfg_.unbound_verbosity_;
+    rec_opts.forward_port_ = recursive_forward_port;
+    rec_opts.msg_cache_mb_ = 1;
+    rec_opts.rrset_cache_mb_ = 2;
+    rec_opts.key_cache_mb_ = 1;
+
+    return init_unbound(sec_opts, rec_opts, error);
 }
 
 void dns_router::start_background_tasks() {

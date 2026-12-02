@@ -49,6 +49,7 @@ public:
     dns_router& operator=(const dns_router&) = delete;
 
     [[nodiscard]] bool init(std::string& error);
+    [[nodiscard]] bool init_with_upstreams(std::uint16_t secure_forward_port, std::uint16_t recursive_forward_port, bool secure_validating, std::string& error);
     void start_background_tasks();
     void stop() noexcept;
 
@@ -79,6 +80,9 @@ private:
         resolve_outcome outcome_{};
         std::vector<std::shared_ptr<asio::steady_timer>> waiters_{};
     };
+
+    void init_auto_forward();
+    [[nodiscard]] bool init_unbound(const unbound_options& sec_opts, const unbound_options& rec_opts, std::string& error);
 
     [[nodiscard]] bool is_proxy_domain(std::string_view qname) const;
     [[nodiscard]] asio::awaitable<std::vector<std::uint8_t>> route_main_query(const parsed_query& q, std::span<const std::uint8_t> raw_req);

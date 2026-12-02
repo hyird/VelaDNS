@@ -11,6 +11,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <asio.hpp>
@@ -564,4 +566,261 @@ VELADNS_TEST(unbound_client_async_resolve_and_timeout_cancel) {
 
     ASSERT_FALSE(timeout_res.ok_);
     ASSERT_TRUE(timeout_res.timed_out_);
+}
+
+VELADNS_TEST(dns_router_offline_cn_overseas_fallback_and_singleflight) {
+    struct mock_udp_dns final {
+        struct record final {
+            std::array<std::uint8_t, 4> ip{};
+            std::uint32_t ttl{120};
+            std::chrono::milliseconds delay{0};
+        };
+
+        mock_udp_dns(std::unordered_map<std::string, record> table) :
+            table_(std::move(table)),
+            io_(1),
+            udp_(io_, asio::ip::udp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0)),
+            port_(udp_.local_endpoint().port()) {
+            asio::co_spawn(io_, serve_loop(), asio::detached);
+            thread_ = std::thread([this]() {
+                io_.run();
+            });
+        }
+
+        ~mock_udp_dns() {
+            stop();
+        }
+
+        void stop() {
+            if (stopped_.exchange(true)) {
+                return;
+            }
+            asio::post(io_, [this]() {
+                std::error_code ec;
+                udp_.close(ec);
+            });
+            if (thread_.joinable()) {
+                thread_.join();
+            }
+        }
+
+        asio::awaitable<void> serve_loop() {
+            std::vector<std::uint8_t> buf(2048);
+            asio::ip::udp::endpoint remote;
+            while (!stopped_.load()) {
+                std::error_code ec;
+                const std::size_t n = co_await udp_.async_receive_from(asio::buffer(buf), remote, asio::redirect_error(asio::use_awaitable, ec));
+                if (ec) {
+                    break;
+                }
+                std::vector<std::uint8_t> raw(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
+                const auto ep = remote;
+                asio::co_spawn(
+                    io_,
+                    [this, raw = std::move(raw), ep]() -> asio::awaitable<void> {
+                    veladns::parsed_query pq;
+                    if (!veladns::parse_query(raw, pq)) {
+                        co_return;
+                    }
+                    total_queries_.fetch_add(1);
+                    if (pq.qname_ == "sf.example.com") {
+                        sf_queries_.fetch_add(1);
+                    }
+                    const auto it = table_.find(pq.qname_);
+                    if (it == table_.end()) {
+                        auto reply = veladns::build_empty_reply(pq, raw, veladns::dns_rcode_nxdomain);
+                        std::error_code sec;
+                        co_await udp_.async_send_to(asio::buffer(reply), ep, asio::redirect_error(asio::use_awaitable, sec));
+                        co_return;
+                    }
+                    if (it->second.delay.count() > 0) {
+                        asio::steady_timer t(io_);
+                        t.expires_after(it->second.delay);
+                        std::error_code tec;
+                        co_await t.async_wait(asio::redirect_error(asio::use_awaitable, tec));
+                        if (stopped_.load()) {
+                            co_return;
+                        }
+                    }
+                    auto reply = veladns::build_empty_reply(pq, raw, veladns::dns_rcode_noerror);
+                    reply.resize(pq.question_end_);
+                    reply[6] = 0;
+                    reply[7] = 1;
+                    reply[10] = 0;
+                    reply[11] = 0;
+                    const std::uint32_t ttl = it->second.ttl;
+                    const auto& ip = it->second.ip;
+                    reply.insert(
+                        reply.end(),
+                        {0xC0,
+                            0x0C,
+                            0x00,
+                            0x01,
+                            0x00,
+                            0x01,
+                            static_cast<std::uint8_t>((ttl >> 24) & 0xFFu),
+                            static_cast<std::uint8_t>((ttl >> 16) & 0xFFu),
+                            static_cast<std::uint8_t>((ttl >> 8) & 0xFFu),
+                            static_cast<std::uint8_t>(ttl & 0xFFu),
+                            0x00,
+                            0x04,
+                            ip[0],
+                            ip[1],
+                            ip[2],
+                            ip[3]});
+                    std::error_code sec;
+                    co_await udp_.async_send_to(asio::buffer(reply), ep, asio::redirect_error(asio::use_awaitable, sec));
+                    co_return;
+                },
+                    asio::detached);
+            }
+            co_return;
+        }
+
+        std::unordered_map<std::string, record> table_;
+        asio::io_context io_;
+        asio::ip::udp::socket udp_;
+        std::uint16_t port_{0};
+        std::atomic<bool> stopped_{false};
+        std::atomic<int> total_queries_{0};
+        std::atomic<int> sf_queries_{0};
+        std::thread thread_{};
+    };
+
+    mock_udp_dns mock_rec({
+        {"cn.example.com", {{223, 5, 5, 5}, 120, std::chrono::milliseconds(0)}},
+        {"global.example.com", {{93, 184, 216, 34}, 120, std::chrono::milliseconds(0)}},
+        {"fallback.example.com", {{93, 184, 216, 34}, 300, std::chrono::milliseconds(0)}},
+    });
+    mock_udp_dns mock_sec({
+        {"global.example.com", {{93, 184, 216, 34}, 120, std::chrono::milliseconds(0)}},
+        {"fallback.example.com", {{93, 184, 216, 34}, 300, std::chrono::milliseconds(0)}},
+        {"sf.example.com", {{1, 1, 1, 1}, 120, std::chrono::milliseconds(80)}},
+    });
+    mock_mihomo_tcp mock_mihomo;
+
+    veladns::config cfg;
+    cfg.listen_addr_ = "127.0.0.1";
+    cfg.main_port_ = pick_free_port();
+    cfg.secure_port_ = pick_free_port();
+    cfg.metrics_port_ = pick_free_port();
+    cfg.auto_enabled_ = true;
+    cfg.auto_host_ = "127.0.0.1";
+    cfg.auto_port_ = mock_mihomo.port();
+    cfg.level_ = veladns::log_level::error;
+
+    auto cn_cidrs = std::make_shared<veladns::cidr_set>();
+    std::string err;
+    ASSERT_TRUE(cn_cidrs->load_text("223.5.5.0/24\n", err));
+    auto priv_domains = veladns::build_private_domains_matcher();
+    auto bundled_proxy = std::make_shared<veladns::domain_matcher>();
+    auto init_rules = std::make_shared<veladns::rule_snapshot>();
+    init_rules->direct_domains_ = std::make_shared<veladns::domain_matcher>();
+    init_rules->user_proxy_domains_ = std::make_shared<veladns::domain_matcher>();
+
+    veladns::logger log(veladns::log_level::error);
+    veladns::metrics_registry metrics;
+    asio::io_context io(ASIO_CONCURRENCY_HINT_UNSAFE_IO);
+
+    veladns::dns_router router(io, cfg, cn_cidrs, priv_domains, bundled_proxy, init_rules, metrics, log, false);
+    ASSERT_TRUE(router.init_with_upstreams(mock_sec.port_, mock_rec.port_, false, err));
+
+    // A. Unknown CN domain -> returns domestic IP directly without touching secure resolver or Mihomo.
+    std::vector<std::uint8_t> cn_reply;
+    // B. Unknown overseas domain -> validated via secure resolver, then forwarded to Mihomo fake-IP.
+    std::vector<std::uint8_t> global_reply;
+    // C. Overseas domain with Mihomo down -> reuses validated real IP with TTL clamped to 5s.
+    std::vector<std::uint8_t> fallback_reply;
+    // D. Concurrent cold queries for sf.example.test -> singleflight deduplicates to 1 upstream query.
+    constexpr int sf_concurrency = 4;
+    std::array<std::vector<std::uint8_t>, sf_concurrency> sf_replies{};
+
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+        cn_reply = co_await router.handle_dns_request(
+            veladns::build_query_packet(0x0101, "cn.example.com", veladns::dns_type_a), false, true);
+        ASSERT_EQ(mock_sec.total_queries_.load(), 0);
+        ASSERT_EQ(mock_mihomo.accept_count(), 0);
+
+        global_reply = co_await router.handle_dns_request(
+            veladns::build_query_packet(0x0102, "global.example.com", veladns::dns_type_a), false, true);
+
+        mock_mihomo.stop();
+        fallback_reply = co_await router.handle_dns_request(
+            veladns::build_query_packet(0x0103, "fallback.example.com", veladns::dns_type_a), false, true);
+
+        // Launch 4 concurrent cold secure lookups for sf.example.com.
+        int remaining = sf_concurrency;
+        asio::steady_timer done(io);
+        done.expires_at(std::chrono::steady_clock::time_point::max());
+        for (int i = 0; i < sf_concurrency; ++i) {
+            asio::co_spawn(
+                io,
+                [&, i]() -> asio::awaitable<void> {
+                sf_replies[static_cast<std::size_t>(i)] = co_await router.handle_dns_request(
+                    veladns::build_query_packet(static_cast<std::uint16_t>(0x0200 + i), "sf.example.com", veladns::dns_type_a),
+                    true,
+                    true);
+                if (--remaining == 0) {
+                    done.cancel();
+                }
+                co_return;
+            },
+                asio::detached);
+        }
+        std::error_code ec;
+        co_await done.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+
+        router.stop();
+        co_return;
+    },
+        asio::detached);
+
+    io.run();
+
+    // Verify A: domestic CN answer.
+    {
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(cn_reply, veladns::dns_type_a, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+        ASSERT_EQ(info.ipv4_answers_[0], ((223u << 24) | (5u << 16) | (5u << 8) | 5u));
+    }
+
+    // Verify B: overseas fake-IP answer (198.18.0.42).
+    {
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(global_reply, veladns::dns_type_a, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+        ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
+    }
+
+    // Verify C: Mihomo down fallback reuses validated real IP (93.184.216.34) with TTL clamped to 5s.
+    {
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(fallback_reply, veladns::dns_type_a, info));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+        ASSERT_EQ(info.ipv4_answers_[0], ((93u << 24) | (184u << 16) | (216u << 8) | 34u));
+        ASSERT_TRUE(info.has_ttl_);
+        ASSERT_EQ(info.min_ttl_, 5u);
+    }
+
+    // Verify D: singleflight deduplicated all 4 concurrent cold lookups into 1 upstream query.
+    ASSERT_EQ(mock_sec.sf_queries_.load(), 1);
+    for (int i = 0; i < sf_concurrency; ++i) {
+        veladns::response_info info;
+        ASSERT_TRUE(veladns::inspect_response(sf_replies[static_cast<std::size_t>(i)], veladns::dns_type_a, info));
+        ASSERT_EQ(info.id_, static_cast<std::uint16_t>(0x0200 + i));
+        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
+        ASSERT_EQ(info.ipv4_answers_[0], ((1u << 24) | (1u << 16) | (1u << 8) | 1u));
+    }
+
+    ASSERT_EQ(metrics.decisions_[static_cast<std::size_t>(veladns::decision_kind::classified_domestic)], 1u);
+    ASSERT_EQ(metrics.decisions_[static_cast<std::size_t>(veladns::decision_kind::classified_overseas)], 2u);
+    ASSERT_EQ(metrics.decisions_[static_cast<std::size_t>(veladns::decision_kind::fakeip_answer)], 1u);
+    ASSERT_EQ(metrics.decisions_[static_cast<std::size_t>(veladns::decision_kind::fallback_reuse_real)], 1u);
 }
