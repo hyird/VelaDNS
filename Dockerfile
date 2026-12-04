@@ -75,7 +75,7 @@ RUN set -eux; \
     test -s /out/usr/share/veladns/rules/proxy.txt; \
     test -s /out/usr/share/veladns/rules/cncidr.txt
 
-FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS binary-builder
+FROM --platform=$BUILDPLATFORM ubuntu:25.10 AS binary-builder
 
 ARG TARGETARCH
 ARG TARGETVARIANT
