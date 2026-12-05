@@ -51,7 +51,7 @@ docker run -d \
     fi
     apk add --no-cache dnsmasq >/dev/null
     exec dnsmasq --keep-in-foreground --no-resolv --no-hosts \
-      --port=5353 --log-facility=- --address=/#/198.18.0.42' >/dev/null
+      --port=5353 --log-facility=- --address=/#/198.18.0.42 --address=/#/fdfe:dcba:9876::42' >/dev/null
 
 mock_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$mock_name")
 
@@ -171,10 +171,11 @@ printf '%s\n' "$nodata_status" | grep -q '198\.18\.0\.42' \
   && fail "NODATA response was converted to fake-IP"
 
 aaaa_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$dns_ip" cloudflare.com AAAA)
-[ -z "$aaaa_answer" ] || fail "IPv6-disabled resolver returned an AAAA record"
+printf '%s\n' "$aaaa_answer" | grep -qi 'fdfe:dcba:9876::42' \
+  || fail "overseas AAAA query did not return fake-IPv6: $aaaa_answer"
 secure_aaaa_answer=$(docker exec "$client_name" \
   dig +time=3 +tries=1 +short -p 5304 "@$dns_ip" cloudflare.com AAAA)
-[ -z "$secure_aaaa_answer" ] || fail "secure listener returned an AAAA record"
+[ -n "$secure_aaaa_answer" ] || fail "secure listener returned no AAAA record"
 
 https_answer=$(docker exec "$client_name" dig +time=3 +tries=1 +short "@$dns_ip" cloudflare.com HTTPS)
 [ -z "$https_answer" ] || fail "HTTPS record was not suppressed"

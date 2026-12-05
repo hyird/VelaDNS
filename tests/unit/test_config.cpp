@@ -37,3 +37,18 @@ VELADNS_TEST(config_parse_log_level) {
     ASSERT_EQ(lvl, veladns::log_level::error);
     ASSERT_FALSE(veladns::parse_log_level("verbose", lvl));
 }
+
+VELADNS_TEST(config_parse_ipv6_mode) {
+    veladns::ipv6_mode mode = veladns::ipv6_mode::no;
+    ASSERT_TRUE(veladns::parse_ipv6_mode("no", mode));
+    ASSERT_EQ(mode, veladns::ipv6_mode::no);
+    ASSERT_TRUE(veladns::parse_ipv6_mode("yes", mode));
+    ASSERT_EQ(mode, veladns::ipv6_mode::yes);
+    ASSERT_TRUE(veladns::parse_ipv6_mode("only6", mode));
+    ASSERT_EQ(mode, veladns::ipv6_mode::only6);
+    ASSERT_TRUE(veladns::parse_ipv6_mode("yes_only6", mode));
+    ASSERT_EQ(mode, veladns::ipv6_mode::yes_only6);
+    ASSERT_TRUE(veladns::parse_ipv6_mode("raw", mode));
+    ASSERT_EQ(mode, veladns::ipv6_mode::raw);
+    ASSERT_FALSE(veladns::parse_ipv6_mode("invalid", mode));
+}

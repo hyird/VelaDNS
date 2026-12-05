@@ -103,9 +103,38 @@ bool parse_log_level(const std::string& raw, log_level& out) noexcept {
     return false;
 }
 
+bool parse_ipv6_mode(const std::string& raw, ipv6_mode& out) noexcept {
+    if (raw == "no") {
+        out = ipv6_mode::no;
+        return true;
+    }
+    if (raw == "yes") {
+        out = ipv6_mode::yes;
+        return true;
+    }
+    if (raw == "only6") {
+        out = ipv6_mode::only6;
+        return true;
+    }
+    if (raw == "yes_only6") {
+        out = ipv6_mode::yes_only6;
+        return true;
+    }
+    if (raw == "raw") {
+        out = ipv6_mode::raw;
+        return true;
+    }
+    return false;
+}
+
 bool load_config_from_env(config& out, std::string& error) {
     config cfg;
     cfg.auto_forward_raw_ = env_or("AUTO_FORWARD", "no");
+    const std::string ipv6_str = env_or("IPV6", "yes");
+    if (!parse_ipv6_mode(ipv6_str, cfg.ipv6_)) {
+        error = "IPV6 must be no, yes, only6, yes_only6, or raw";
+        return false;
+    }
     const std::string level_str = env_or("LOG_LEVEL", "warn");
     if (!parse_log_level(level_str, cfg.level_)) {
         error = "LOG_LEVEL must be debug, info, warn, or error";

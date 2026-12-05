@@ -203,7 +203,12 @@ private:
             reply[7] = 1;  // ANCOUNT=1
             reply[10] = 0;
             reply[11] = 0;  // ARCOUNT=0
-            reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 198, 18, 0, 42});
+            if (pq.qtype_ == veladns::dns_type_aaaa) {
+                reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10,
+                                           0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42});
+            } else {
+                reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 198, 18, 0, 42});
+            }
 
             std::vector<std::uint8_t> framed;
             framed.push_back(static_cast<std::uint8_t>((reply.size() >> 8) & 0xFFu));
@@ -276,14 +281,7 @@ VELADNS_TEST(single_thread_server_routing_admin_reload_and_tcp_reuse) {
     ASSERT_TRUE(ready.find("HTTP/1.1 200 OK\r\n") == 0);
     ASSERT_TRUE(ready.find("\r\n\r\nok\n") != std::string::npos);
 
-    // 2. Rejected AAAA, HTTPS, ANY, private domains on :main_port_ (UDP + TCP).
-    {
-        auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(1, "example.com", veladns::dns_type_aaaa));
-        veladns::response_info info;
-        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_aaaa, info));
-        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
-        ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
-    }
+    // 2. Rejected HTTPS, ANY, private domains on :main_port_ (UDP + TCP).
     {
         auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(2, "example.com", veladns::dns_type_https));
         veladns::response_info info;
@@ -303,15 +301,8 @@ VELADNS_TEST(single_thread_server_routing_admin_reload_and_tcp_reuse) {
         ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_a, info));
         ASSERT_EQ(info.rcode_, veladns::dns_rcode_nxdomain);
     }
-    {
-        auto rep = udp_exchange(cfg.secure_port_, veladns::build_query_packet(5, "example.com", veladns::dns_type_aaaa));
-        veladns::response_info info;
-        ASSERT_TRUE(veladns::inspect_response(rep, veladns::dns_type_aaaa, info));
-        ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
-        ASSERT_EQ(info.ancount_, static_cast<std::uint16_t>(0));
-    }
 
-    // 3. Both user and bundled proxy domains route directly to mock Mihomo (198.18.0.42).
+    // 3. Both user and bundled proxy domains route A and AAAA directly to mock Mihomo (198.18.0.42 / fdfe:dcba:9876::42).
     for (const char* domain : {"fakeip-first.test", "bundled-proxy.test"}) {
         auto rep = udp_exchange(cfg.main_port_, veladns::build_query_packet(6, domain, veladns::dns_type_a));
         veladns::response_info info;
@@ -319,6 +310,13 @@ VELADNS_TEST(single_thread_server_routing_admin_reload_and_tcp_reuse) {
         ASSERT_EQ(info.rcode_, veladns::dns_rcode_noerror);
         ASSERT_EQ(info.ipv4_answers_.size(), static_cast<std::size_t>(1));
         ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
+
+        auto rep6 = udp_exchange(cfg.main_port_, veladns::build_query_packet(16, domain, veladns::dns_type_aaaa));
+        veladns::response_info info6;
+        ASSERT_TRUE(veladns::inspect_response(rep6, veladns::dns_type_aaaa, info6));
+        ASSERT_EQ(info6.rcode_, veladns::dns_rcode_noerror);
+        ASSERT_TRUE(info6.has_wanted_answer_);
+        ASSERT_EQ(info6.ancount_, static_cast<std::uint16_t>(1));
     }
 
     // 4. Direct rule snapshot hot-reload (user rules only; bundled proxy rules remain intact).

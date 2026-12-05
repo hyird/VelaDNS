@@ -421,7 +421,7 @@ asio::awaitable<dns_router::auto_forward_outcome> dns_router::exchange_auto_forw
 }
 
 asio::awaitable<std::vector<std::uint8_t>> dns_router::route_secure_query(const parsed_query& q, std::span<const std::uint8_t> raw_req) {
-    if (q.qtype_ == dns_type_aaaa) {
+    if (q.qtype_ == dns_type_aaaa && cfg_.ipv6_ == ipv6_mode::no) {
         metrics_.inc_decision(decision_kind::secure_listener_rejected_ipv6);
         co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
     }
@@ -441,8 +441,34 @@ asio::awaitable<std::vector<std::uint8_t>> dns_router::route_secure_query(const 
     co_return build_empty_reply(q, raw_req, dns_rcode_servfail);
 }
 
+asio::awaitable<std::pair<bool, bool>> dns_router::probe_ipv4_status(const parsed_query& q, bool use_recursive) {
+    const auto a_probe_req = build_query_packet(q.id_, q.qname_, dns_type_a, q.qclass_, q.edns_do_, false, q.edns_udp_size_);
+    parsed_query a_probe_q;
+    if (!parse_query(a_probe_req, a_probe_q)) {
+        co_return std::pair<bool, bool>{false, false};
+    }
+    resolve_outcome a_probe;
+    if (use_recursive && recursive_unbound_ && recursive_unbound_->is_ready()) {
+        a_probe = co_await resolve_unbound(*recursive_unbound_, a_probe_q, a_probe_req, recursive_fallback_timeout, false);
+    }
+    if (!a_probe.ok_) {
+        a_probe = co_await resolve_secure_cached(a_probe_q, a_probe_req);
+    }
+    const bool has_v4 = a_probe.ok_ && !a_probe.bogus_ && a_probe.rcode_ == dns_rcode_noerror && !a_probe.info_.ipv4_answers_.empty();
+    bool is_cn = false;
+    if (has_v4 && cn_cidrs_) {
+        for (std::uint32_t ip : a_probe.info_.ipv4_answers_) {
+            if (cn_cidrs_->contains(ip)) {
+                is_cn = true;
+                break;
+            }
+        }
+    }
+    co_return std::pair<bool, bool>{has_v4, is_cn};
+}
+
 asio::awaitable<std::vector<std::uint8_t>> dns_router::route_main_query(const parsed_query& q, std::span<const std::uint8_t> raw_req) {
-    if (q.qtype_ == dns_type_aaaa) {
+    if (q.qtype_ == dns_type_aaaa && cfg_.ipv6_ == ipv6_mode::no) {
         metrics_.inc_decision(decision_kind::rejected_ipv6);
         co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
     }
@@ -460,6 +486,13 @@ asio::awaitable<std::vector<std::uint8_t>> dns_router::route_main_query(const pa
 
     const auto rules = current_rules_;
     if (rules && rules->direct_domains_ && rules->direct_domains_->match(q.qname_)) {
+        if (q.qtype_ == dns_type_aaaa && cfg_.ipv6_ == ipv6_mode::only6) {
+            const auto probe = co_await probe_ipv4_status(q, false);
+            if (probe.first) {
+                metrics_.inc_decision(decision_kind::rejected_ipv6);
+                co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
+            }
+        }
         metrics_.inc_decision(decision_kind::direct);
         auto res = co_await resolve_secure_cached(q, raw_req);
         if (res.ok_ && !res.packet_.empty()) {
@@ -470,17 +503,31 @@ asio::awaitable<std::vector<std::uint8_t>> dns_router::route_main_query(const pa
     }
 
     if (is_proxy_domain(q.qname_)) {
+        if (q.qtype_ == dns_type_aaaa) {
+            if (cfg_.ipv6_ == ipv6_mode::yes && !cfg_.auto_enabled_) {
+                metrics_.inc_decision(decision_kind::rejected_ipv6);
+                co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
+            }
+            if (cfg_.ipv6_ == ipv6_mode::only6 || cfg_.ipv6_ == ipv6_mode::yes_only6) {
+                const auto probe = co_await probe_ipv4_status(q, false);
+                if (probe.first) {
+                    metrics_.inc_decision(decision_kind::rejected_ipv6);
+                    co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
+                }
+            }
+        }
         metrics_.inc_decision(decision_kind::proxy);
         if (!cfg_.auto_enabled_) {
             metrics_.inc_decision(decision_kind::proxy_unavailable);
             co_return build_empty_reply(q, raw_req, dns_rcode_servfail);
         }
-        if (q.qtype_ == dns_type_a) {
+        const bool is_ip_query = (q.qtype_ == dns_type_a || q.qtype_ == dns_type_aaaa);
+        if (is_ip_query) {
             metrics_.inc_decision(decision_kind::fakeip_attempt);
         }
         auto af = co_await exchange_auto_forward(q, raw_req, auto_forward_budget);
         if (af.ok_ && !af.packet_.empty()) {
-            if (q.qtype_ == dns_type_a && af.info_.rcode_ == dns_rcode_noerror && af.info_.has_wanted_answer_) {
+            if (is_ip_query && af.info_.rcode_ == dns_rcode_noerror && af.info_.has_wanted_answer_) {
                 metrics_.inc_decision(decision_kind::fakeip_answer);
             }
             co_return std::move(af.packet_);
@@ -493,7 +540,7 @@ asio::awaitable<std::vector<std::uint8_t>> dns_router::route_main_query(const pa
     }
 
     metrics_.inc_decision(decision_kind::unknown);
-    if (q.qtype_ != dns_type_a) {
+    if (q.qtype_ != dns_type_a && q.qtype_ != dns_type_aaaa) {
         auto res = co_await resolve_secure_cached(q, raw_req);
         if (res.ok_ && !res.packet_.empty()) {
             co_return std::move(res.packet_);
@@ -502,26 +549,60 @@ asio::awaitable<std::vector<std::uint8_t>> dns_router::route_main_query(const pa
         co_return build_empty_reply(q, raw_req, dns_rcode_servfail);
     }
 
-    // Unknown A query: plaintext CN classification first (2s threshold), fallback to secure resolver.
+    // Unknown A/AAAA query: classify via IPv4 CN CIDR first, then resolve domestic or FakeIP overseas.
     resolve_outcome rec_res;
     resolve_outcome sec_res;
     bool used_secure_fallback = false;
 
-    if (recursive_unbound_ && recursive_unbound_->is_ready()) {
-        rec_res = co_await resolve_unbound(*recursive_unbound_, q, raw_req, recursive_fallback_timeout, false);
-    }
-    if (!rec_res.ok_) {
-        sec_res = co_await resolve_secure_cached(q, raw_req);
-        used_secure_fallback = true;
-    }
+    if (q.qtype_ == dns_type_a) {
+        if (recursive_unbound_ && recursive_unbound_->is_ready()) {
+            rec_res = co_await resolve_unbound(*recursive_unbound_, q, raw_req, recursive_fallback_timeout, false);
+        }
+        if (!rec_res.ok_) {
+            sec_res = co_await resolve_secure_cached(q, raw_req);
+            used_secure_fallback = true;
+        }
 
-    const resolve_outcome& probe = used_secure_fallback ? sec_res : rec_res;
-    if (probe.ok_ && !probe.bogus_ && probe.rcode_ == dns_rcode_noerror && !probe.info_.ipv4_answers_.empty() && cn_cidrs_) {
-        for (std::uint32_t ip : probe.info_.ipv4_answers_) {
-            if (cn_cidrs_->contains(ip)) {
-                metrics_.inc_decision(decision_kind::classified_domestic);
-                co_return probe.packet_;
+        const resolve_outcome& probe = used_secure_fallback ? sec_res : rec_res;
+        if (probe.ok_ && !probe.bogus_ && probe.rcode_ == dns_rcode_noerror && !probe.info_.ipv4_answers_.empty() && cn_cidrs_) {
+            for (std::uint32_t ip : probe.info_.ipv4_answers_) {
+                if (cn_cidrs_->contains(ip)) {
+                    metrics_.inc_decision(decision_kind::classified_domestic);
+                    co_return probe.packet_;
+                }
             }
+        }
+    } else {
+        const auto probe = co_await probe_ipv4_status(q, true);
+        const bool has_v4 = probe.first;
+        const bool is_domestic = probe.second;
+        if (is_domestic) {
+            if (cfg_.ipv6_ == ipv6_mode::only6) {
+                metrics_.inc_decision(decision_kind::rejected_ipv6);
+                co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
+            }
+            metrics_.inc_decision(decision_kind::classified_domestic);
+            resolve_outcome dom_res;
+            if (recursive_unbound_ && recursive_unbound_->is_ready()) {
+                dom_res = co_await resolve_unbound(*recursive_unbound_, q, raw_req, recursive_fallback_timeout, false);
+            }
+            if (!dom_res.ok_) {
+                dom_res = co_await resolve_secure_cached(q, raw_req);
+            }
+            if (dom_res.ok_ && !dom_res.packet_.empty()) {
+                co_return std::move(dom_res.packet_);
+            }
+            if (dom_res.canceled_) {
+                metrics_.main_listener_.canceled_total_ += 1;
+            } else {
+                metrics_.main_listener_.err_total_ += 1;
+            }
+            co_return build_empty_reply(q, raw_req, dns_rcode_servfail);
+        }
+        if ((cfg_.ipv6_ == ipv6_mode::yes && !cfg_.auto_enabled_) ||
+            ((cfg_.ipv6_ == ipv6_mode::only6 || cfg_.ipv6_ == ipv6_mode::yes_only6) && has_v4)) {
+            metrics_.inc_decision(decision_kind::rejected_ipv6);
+            co_return build_empty_reply(q, raw_req, dns_rcode_noerror);
         }
     }
 
@@ -545,7 +626,7 @@ asio::awaitable<std::vector<std::uint8_t>> dns_router::route_main_query(const pa
         co_return std::move(sec_res.packet_);
     }
 
-    if (sec_res.rcode_ == dns_rcode_noerror && !sec_res.info_.ipv4_answers_.empty()) {
+    if (sec_res.rcode_ == dns_rcode_noerror && sec_res.info_.has_wanted_answer_) {
         metrics_.inc_decision(decision_kind::validated_foreign);
         metrics_.inc_decision(decision_kind::fakeip_attempt);
         auto af = co_await exchange_auto_forward(q, raw_req, auto_forward_budget);

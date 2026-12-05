@@ -154,6 +154,7 @@ LABEL org.opencontainers.image.title="VelaDNS" \
 COPY --from=rootfs /out/ /
 
 ENV AUTO_FORWARD=no \
+    IPV6=yes \
     LOG_LEVEL=warn \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     TZ=Asia/Shanghai

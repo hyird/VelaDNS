@@ -10,12 +10,21 @@ enum class log_level : std::uint8_t { debug = 0,
     warn = 2,
     error = 3 };
 
+enum class ipv6_mode : std::uint8_t {
+    no = 0,
+    yes = 1,
+    only6 = 2,
+    yes_only6 = 3,
+    raw = 4,
+};
+
 struct config final {
     std::string auto_forward_raw_{"no"};
     bool auto_enabled_{false};
     std::string auto_host_{};
     std::uint16_t auto_port_{53};
 
+    ipv6_mode ipv6_{ipv6_mode::yes};
     log_level level_{log_level::warn};
     int unbound_verbosity_{0};
 
@@ -32,6 +41,7 @@ struct config final {
 
 [[nodiscard]] bool parse_forward_endpoint(const std::string& raw, std::string& host, std::uint16_t& port, std::string& error);
 [[nodiscard]] bool parse_log_level(const std::string& raw, log_level& out) noexcept;
+[[nodiscard]] bool parse_ipv6_mode(const std::string& raw, ipv6_mode& out) noexcept;
 [[nodiscard]] bool load_config_from_env(config& out, std::string& error);
 [[nodiscard]] bool prepare_data_files(const config& cfg, std::string& error);
 [[nodiscard]] std::string resolve_trust_anchor_path(const config& cfg);

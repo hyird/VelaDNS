@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <asio.hpp>
@@ -85,6 +86,7 @@ private:
     [[nodiscard]] bool init_unbound(const unbound_options& sec_opts, const unbound_options& rec_opts, std::string& error);
 
     [[nodiscard]] bool is_proxy_domain(std::string_view qname) const;
+    [[nodiscard]] asio::awaitable<std::pair<bool, bool>> probe_ipv4_status(const parsed_query& q, bool use_recursive);
     [[nodiscard]] asio::awaitable<std::vector<std::uint8_t>> route_main_query(const parsed_query& q, std::span<const std::uint8_t> raw_req);
     [[nodiscard]] asio::awaitable<std::vector<std::uint8_t>> route_secure_query(const parsed_query& q, std::span<const std::uint8_t> raw_req);
 
