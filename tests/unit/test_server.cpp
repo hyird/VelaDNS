@@ -204,8 +204,7 @@ private:
             reply[10] = 0;
             reply[11] = 0;  // ARCOUNT=0
             if (pq.qtype_ == veladns::dns_type_aaaa) {
-                reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10,
-                                           0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42});
+                reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10, 0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42});
             } else {
                 reply.insert(reply.end(), {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 198, 18, 0, 42});
             }
@@ -345,13 +344,13 @@ VELADNS_TEST(single_thread_server_routing_admin_reload_and_tcp_reuse) {
         ASSERT_EQ(info.ipv4_answers_[0], ((198u << 24) | (18u << 16) | 42u));
     }
 
-    // Verify persistent TCP connection reuse across all 7 Mihomo queries (single TCP connection).
+    // Verify persistent TCP connection reuse across all 9 Mihomo queries (single TCP connection).
     ASSERT_EQ(mock_mihomo.accept_count(), 1);
 
     // 5. Prometheus metrics reflect queries.
     const std::string prom = http_get(cfg.metrics_port_, "/metrics");
     ASSERT_TRUE(prom.find("HTTP/1.1 200 OK\r\n") == 0);
-    ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"proxy\"} 7\n") != std::string::npos);
+    ASSERT_TRUE(prom.find("veladns_decisions_total{decision=\"proxy\"} 9\n") != std::string::npos);
 
     // 6. Keep an idle TCP client open to verify direct-disconnect shutdown completes immediately.
     const int idle_fd = ::socket(AF_INET, SOCK_STREAM, 0);
