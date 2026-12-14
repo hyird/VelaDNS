@@ -1,0 +1,6 @@
+# Domains forced through encrypted DNSSEC-validated real-IP resolution (hot-reloaded).
+# Bypasses both domestic recursive classification and Mihomo Fake-IP forwarding.
+# Syntax: domain:<suffix> | full:<exact> | keyword:<substr> | regexp:<pattern>
+
+domain:msftncsi.com
+full:www.msftconnecttest.com

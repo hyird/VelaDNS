@@ -1,0 +1,5 @@
+# Static host mappings and automatic reverse PTR records (hot-reloaded).
+# Syntax: <ipv4-or-ipv6> <hostname> [alias...]
+# Example:
+# 192.168.1.1 router.lan
+# fd00::10 nas.home.arpa nas

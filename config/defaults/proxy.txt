@@ -1,0 +1,3 @@
+# Domains forced through Mihomo Fake-IP forwarding when AUTO_FORWARD is enabled,
+# or encrypted DNSSEC real-IP resolution when AUTO_FORWARD is disabled (hot-reloaded).
+# Syntax: domain:<suffix> | full:<exact> | keyword:<substr> | regexp:<pattern>

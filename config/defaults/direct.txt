@@ -1,0 +1,40 @@
+# Domains forced through the local domestic recursive resolver (hot-reloaded).
+# Useful for domestic CDN hosts (takes precedence over bundled proxy rules).
+# Syntax: domain:<suffix> | full:<exact> | keyword:<substr> | regexp:<pattern>
+
+full:dns.alidns.com
+full:doh.pub
+full:doh.360.cn
+domain:steamcontent.com
+domain:steamserver.net
+domain:steamusercontent.com
+domain:client-download.steampowered.com
+domain:steam-content-dnld-1.apac-1-cdn.cqloud.com
+domain:steampipe.akamaized.net
+full:steampipe.akamaized.net
+domain:cm.steampowered.com
+full:cm.steampowered.com
+domain:st.dl.eccdnx.com
+domain:st.dl.bscstorage.net
+domain:st.dl.pinyuncloud.com
+domain:dl.steam.clngaa.com
+domain:cdn-qc.content.steamchina.com
+domain:cdn-ali.content.steamchina.com
+domain:xz.pphimalayanrt.com
+domain:lv.queniujq.cn
+domain:alibaba.cdn.steampipe.steamcontent.com
+domain:steampipe.steamcontent.tnkjmec.com
+domain:aaplimg.com
+domain:apple-cloudkit.com
+domain:apple-dns.net
+domain:apple-mapkit.com
+domain:apple.com
+domain:applemusic.com
+domain:appstore.com
+domain:cdn-apple.com
+domain:icloud-content.com
+domain:icloud.com
+domain:itunes.com
+domain:mac.com
+domain:me.com
+domain:mzstatic.com

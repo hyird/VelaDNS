@@ -1,0 +1,14 @@
+.git
+.github
+.idea
+.vscode
+.cache
+vcpkg
+build
+build-*
+docs
+routeros
+tests
+*.md
+docker-compose.yml
+.clang-format

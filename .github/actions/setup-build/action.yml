@@ -1,0 +1,100 @@
+name: Setup musl build
+description: Restore this run's resolved LLVM musl toolchain, vcpkg binary cache, and ccache.
+
+inputs:
+  toolchain-release:
+    description: clang-cross release resolved once for this workflow run.
+    required: true
+  toolchain-sha256:
+    description: Official SHA256 for the resolved musl toolchain archive.
+    required: true
+  target-triple:
+    description: Target LLVM musl triple.
+    required: true
+  triplet:
+    description: vcpkg target triplet (x64-linux-musl, arm64-linux-musl, arm-linux-musl).
+    required: true
+  vcpkg-commit:
+    description: Latest microsoft/vcpkg commit SHA resolved once for this workflow run.
+    required: true
+
+outputs:
+  compiler-cache-hit:
+    description: Whether the exact compiler cache key was restored.
+    value: ${{ steps.ccache.outputs.cache-hit }}
+  compiler-cache-key:
+    description: Primary compiler cache key for this job.
+    value: ${{ steps.ccache.outputs.cache-primary-key }}
+  vcpkg-cache-hit:
+    description: Whether the exact dependency cache key was restored.
+    value: ${{ steps.vcpkg-cache.outputs.cache-hit }}
+  vcpkg-cache-key:
+    description: Primary dependency cache key for this job.
+    value: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Configure vcpkg concurrency
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "VCPKG_MAX_CONCURRENCY=$(nproc)" >> "$GITHUB_ENV"
+
+    - name: Setup LLVM and build tools
+      uses: ./.github/actions/setup-llvm
+      with:
+        toolchain-release: ${{ inputs.toolchain-release }}
+        toolchain-sha256: ${{ inputs.toolchain-sha256 }}
+        target-triple: ${{ inputs.target-triple }}
+        tools: cmake@latest ninja@latest ccache@latest
+        save-cache: 'true'
+
+    - name: Configure compiler cache metadata
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "CCACHE_EXTRAFILES=$VELADNS_MUSL_ROOT/bin/clang" >> "$GITHUB_ENV"
+
+    - name: Show toolchain configuration
+      shell: bash
+      run: |
+        cmake --version
+        ninja --version
+        "$VELADNS_MUSL_ROOT/bin/clang" --version
+        "$VELADNS_MUSL_ROOT/bin/clang++" --version
+        ld.lld --version
+        ccache --version
+
+    - name: Restore compiler cache
+      id: ccache
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ hashFiles('.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/*.cmake') }}-${{ github.sha }}
+        restore-keys: |
+          ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ hashFiles('.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/*.cmake') }}-
+
+    - name: Restore vcpkg binary cache
+      id: vcpkg-cache
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+        key: vcpkg-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ inputs.vcpkg-commit }}-${{ hashFiles('vcpkg.json', 'cmake/ports/**', 'cmake/llvm.cmake', 'cmake/triplets/*.cmake') }}
+        restore-keys: |
+          vcpkg-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ inputs.vcpkg-commit }}-
+          vcpkg-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-
+
+    - name: Bootstrap vcpkg
+      shell: bash
+      env:
+        VCPKG_COMMIT: ${{ inputs.vcpkg-commit }}
+      run: |
+        set -euo pipefail
+        [[ "$VCPKG_COMMIT" =~ ^[[:xdigit:]]{40}$ ]]
+        mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+        git init "$VCPKG_ROOT"
+        git -C "$VCPKG_ROOT" remote add origin https://github.com/microsoft/vcpkg.git
+        git -C "$VCPKG_ROOT" fetch --depth 1 origin "$VCPKG_COMMIT"
+        git -C "$VCPKG_ROOT" checkout --detach FETCH_HEAD
+        env -u CC -u CXX bash "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
